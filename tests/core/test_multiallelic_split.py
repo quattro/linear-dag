@@ -217,11 +217,13 @@ def test_biallelic_output_is_unchanged_when_split_enabled(test_data_dir):
     assert default[3] == split[3]
 
 
-def test_lineararg_reconstructs_native_split_matrix(test_data_dir):
+@pytest.mark.parametrize("method", ["legacy", "msbf"])
+def test_lineararg_reconstructs_native_split_matrix(test_data_dir, method):
     linarg, genotypes = LinearARG.from_vcf(
         test_data_dir / "multiallelic_split.vcf",
         split_multiallelics=True,
         return_genotypes=True,
+        recombination_method=method,
     )
 
     np.testing.assert_allclose(linarg @ np.eye(genotypes.shape[1]), genotypes.toarray())

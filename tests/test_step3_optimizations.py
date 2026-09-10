@@ -1,5 +1,6 @@
 import h5py
 import numpy as np
+import pytest
 
 from scipy.sparse import csc_matrix, csr_matrix
 
@@ -150,7 +151,11 @@ def test_remove_degree_zero_nodes_keeps_required_nodes_in_sorted_order():
     np.testing.assert_array_equal(sample_indices, np.array([3]))
 
 
-def test_native_multiallelic_step1_artifact_survives_optimized_steps2_and3(test_data_dir, tmp_path):
+@pytest.mark.parametrize("step2_method", ["legacy", "msbf"])
+@pytest.mark.parametrize("step3_method", ["legacy", "msbf"])
+def test_native_multiallelic_step1_artifact_survives_optimized_steps2_and3(
+    test_data_dir, tmp_path, step2_method, step3_method
+):
     partition_id = "0_1:100-160"
     output_id = "0_1:100-160"
     genotype_dir = tmp_path / "genotype_matrices"
@@ -164,8 +169,8 @@ def test_native_multiallelic_step1_artifact_survives_optimized_steps2_and3(test_
     variant_info.write_csv(metadata_dir / f"{partition_id}.txt", separator=" ")
 
     run_forward_backward(str(tmp_path), "", partition_id)
-    reduction_union_recom(str(tmp_path), "", partition_id)
-    merge(str(tmp_path), "", [partition_id], output_id)
+    reduction_union_recom(str(tmp_path), "", partition_id, recombination_method=step2_method)
+    merge(str(tmp_path), "", [partition_id], output_id, recombination_method=step3_method)
 
     expected_genotypes, expected_flip, expected_variants, _ = read_vcf(
         vcf_path,
