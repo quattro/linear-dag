@@ -49,6 +49,23 @@ def test_direct_recombination_merge_preserves_graph_order_and_linearization(tmp_
             num_nodes=6,
         )
 
+    _check_direct_recombination_merge(tmp_path, partition_ids, expected_heap_length=len(edges) * len(partition_ids) + 2)
+
+
+def test_direct_recombination_merge_outgrows_short_heap(tmp_path):
+    # These one-variant partitions create 289 edges. Factoring needs more
+    # than 291 heap entries but fits within the original 362 clique rows.
+    matrix = np.random.default_rng(83).integers(0, 2, size=(20, 30), dtype=np.int32)
+    samples = np.arange(1, matrix.shape[0] + 1)
+    partition_ids = [f"part{i}" for i in range(matrix.shape[1])]
+    for column, partition_id in enumerate(partition_ids):
+        edges = [(0, i + 1) for i in np.flatnonzero(matrix[:, column])]
+        _write_brick_graph(tmp_path / f"{partition_id}.h5", edges, samples, [0], len(samples) + 1)
+
+    _check_direct_recombination_merge(tmp_path, partition_ids, expected_heap_length=362)
+
+
+def _check_direct_recombination_merge(tmp_path, partition_ids, expected_heap_length):
     num_samples, num_nodes, num_edges = get_graph_statistics(str(tmp_path), partition_ids)
     merged, expected_variants, _, _ = merge_brick_graphs(str(tmp_path), partition_ids)
     expected = Recombination.from_graph(merged)
@@ -72,8 +89,11 @@ def test_direct_recombination_merge_preserves_graph_order_and_linearization(tmp_
 
     actual.compute_cliques()
     actual.collect_cliques(num_edges + 2)
+    assert len(actual.get_heap[1]) == num_edges + 2 < reserved_edges
     expected.find_recombinations()
     actual.find_recombinations()
+    assert len(actual.get_heap[1]) == expected_heap_length
+    assert len(actual.get_clique_rows) == reserved_edges
     assert actual.edge_list() == expected.edge_list()
     assert actual.number_of_nodes == expected.number_of_nodes
 

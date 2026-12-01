@@ -209,32 +209,32 @@ cdef class Recombination(DiGraph):
         self.collapse_clique(clique_index, new_node.index, clique_rows)
 
     cdef void _ensure_clique_capacity(self, long needed):
-        # Clique IDs increase as neighboring pairs are reassigned, even while
-        # edge count decreases. Grow all ID-indexed workspace together.
         cdef long capacity = self.clique_rows.n
         cdef long row, value
         cdef long[:] values
         cdef long[:] priorities
         cdef LinkedListArray expanded
         cdef CountingArray tracker
-        if needed <= capacity:
+        # Step 3 may start with a shorter priority array than the clique rows.
+        # The heap capacity is always the smaller (or equal) limit.
+        if needed <= self.clique_size_heap.n:
             return
         while capacity < needed:
             capacity *= 2
-        expanded = LinkedListArray(capacity, self.clique_rows.capacity)
-        for row in range(self.clique_rows.n):
-            values = self.clique_rows.extract(row)
-            for value in values:
-                expanded._extend(row, value)
         priorities = np.zeros(capacity, dtype=np.int64)
         priorities[:self.clique_size_heap.n] = self.clique_size_heap.priority
-        tracker = CountingArray(capacity)
-        self.clique_rows = expanded
+        if capacity > self.clique_rows.n:
+            expanded = LinkedListArray(capacity, self.clique_rows.capacity)
+            for row in range(self.clique_rows.n):
+                values = self.clique_rows.extract(row)
+                for value in values:
+                    expanded._extend(row, value)
+            # The next update starts a fresh grouping.
+            tracker = CountingArray(capacity)
+            self.clique_rows = expanded
+            self.unique_cliques_tracker = tracker
         self.clique_size_heap.priority = priorities
         self.clique_size_heap.n = capacity
-        # Called after the current grouping is complete; the next update starts
-        # a fresh grouping. Retain the existing heap and its tie ordering.
-        self.unique_cliques_tracker = tracker
 
     cdef void update_trios(self, long p, long[:] edges, long new_node):
         cdef long num_trios = len(edges)
