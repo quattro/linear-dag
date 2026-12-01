@@ -1,9 +1,10 @@
 import h5py
 import numpy as np
+import pytest
 
 from scipy.sparse import csc_matrix
 
-from linear_dag import LinearARG, OneSparseMatrix
+from linear_dag import decompress_edge_weights_file, LinearARG, OneSparseMatrix
 from linear_dag.association.blup import blup
 
 
@@ -106,3 +107,82 @@ def test_common_csc_read_operations_remain_available(linarg_h5_path, first_block
     assert np.array_equal(linarg.A.data, adjacency.data)
     np.testing.assert_allclose(linarg.A @ vector, adjacency @ vector)
     np.testing.assert_allclose(vector @ linarg.A, vector @ adjacency)
+
+
+@pytest.mark.parametrize("blosc", [False, True])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_decompress_edge_weights_copy(tmp_path, linarg_h5_path, first_block_name, grouped, blosc):
+    graph = LinearARG.read(linarg_h5_path, block=first_block_name, load_metadata=not blosc)
+    source = tmp_path / "compressed.h5"
+    output = tmp_path / "explicit.h5"
+    block_info = {"chrom": "1", "start": 1, "end": 1000} if grouped else None
+    if blosc:
+        pytest.importorskip("hdf5plugin")
+        graph.write_blosc(source, block_info=block_info, compress_edge_weights=True)
+    else:
+        graph.write(source, block_info=block_info, compress_edge_weights=True)
+    block = ("1_1_1000" if blosc else "1:1-1000") if grouped else "/"
+    expected_weights = graph.A.data
+    assert np.any(expected_weights < 0)
+    with h5py.File(source, "r+") as h5:
+        h5.create_group("provenance").attrs["run"] = "original"
+        h5[block]["indices"].attrs["custom"] = 17
+        if grouped:
+            h5.copy(block, "other")
+    source.chmod(0o440)
+    source_bytes = source.read_bytes()
+
+    decompress_edge_weights_file(source, output, block=block if grouped else None)
+
+    assert output.stat().st_mode == source.stat().st_mode
+
+    assert source.read_bytes() == source_bytes
+    with h5py.File(source) as before, h5py.File(output) as after:
+        group = after[block]
+        np.testing.assert_array_equal(group["data"][:], expected_weights)
+        assert "edge_weight_encoding" not in group.attrs
+        assert "nonunit_values" not in group and "nonunit_edge_indices" not in group
+        assert after["provenance"].attrs["run"] == "original"
+        assert group["indices"].attrs["custom"] == 17
+        np.testing.assert_array_equal(before["iids"][:], after["iids"][:])
+        for name, value in before[block].attrs.items():
+            if name != "edge_weight_encoding":
+                np.testing.assert_array_equal(group.attrs[name], value)
+        for name, dataset in before[block].items():
+            if isinstance(dataset, h5py.Dataset) and name not in {"nonunit_values", "nonunit_edge_indices"}:
+                np.testing.assert_array_equal(group[name][:], dataset[:])
+                assert group[name].dtype == dataset.dtype
+        if grouped:
+            assert after["other"].attrs["edge_weight_encoding"] == "one_sparse_v1"
+            assert "data" not in after["other"]
+
+    restored = LinearARG.read(output, block=block, load_metadata=not blosc)
+    np.testing.assert_array_equal(restored @ np.ones(graph.shape[1]), graph @ np.ones(graph.shape[1]))
+    # A second pass covers already-explicit input and whole-file conversion of mixed layouts.
+    all_explicit = tmp_path / "all.h5"
+    decompress_edge_weights_file(output, all_explicit)
+    with h5py.File(all_explicit) as h5:
+        np.testing.assert_array_equal(h5[block]["data"][:], expected_weights)
+        if grouped:
+            np.testing.assert_array_equal(h5["other/data"][:], expected_weights)
+
+
+def test_decompress_edge_weights_failure_leaves_files_intact(tmp_path, linarg_h5_path, first_block_name):
+    graph = LinearARG.read(linarg_h5_path, block=first_block_name)
+    source = tmp_path / "source.h5"
+    output = tmp_path / "output.h5"
+    graph.write(source, compress_edge_weights=True)
+    with h5py.File(source, "r+") as h5:
+        h5["nonunit_edge_indices"][0] = -1
+    source_bytes = source.read_bytes()
+    with pytest.raises(ValueError, match="in-range"):
+        decompress_edge_weights_file(source, output)
+    assert list(tmp_path.iterdir()) == [source]
+
+    output.write_bytes(b"keep")
+    with pytest.raises(FileExistsError):
+        decompress_edge_weights_file(source, output)
+    with pytest.raises(FileExistsError):
+        decompress_edge_weights_file(source, source)
+    assert output.read_bytes() == b"keep"
+    assert source.read_bytes() == source_bytes

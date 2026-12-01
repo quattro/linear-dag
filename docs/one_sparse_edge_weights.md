@@ -92,6 +92,26 @@ The `data` dataset is omitted from the explicit compressed schema. Existing HDF5
 
 The on-disk reduction is much smaller than the in-memory reduction because HDF5 gzip compression already encodes a long, repetitive integer array efficiently. On three representative 20 Mb blocks, the optional format reduced total serialized size by 1.6%, 2.4%, and 1.9%. The main benefit is therefore resident memory, particularly when several blocks are loaded by parallel workers, rather than disk capacity.
 
+### Restoring explicit weights
+
+To produce a new HDF5 file with one integer weight per edge, call the Python API with the source and destination paths.
+
+```python
+from linear_dag import decompress_edge_weights_file
+
+decompress_edge_weights_file("compressed.h5", "explicit.h5")
+```
+
+The conversion restores the exact CSC `data` array, including negative and other non-unit weights. It handles a root-level graph or a container of named blocks. Pass `block="1:1-1000"` to convert only that group. Other datasets and HDF5 attributes are copied, including root IIDs, variant metadata, and block annotations. The destination must be a new path.
+
+Rare-variant augmentation accepts either edge-weight layout directly in block-structured files. Each block receiving calls uses explicit weights in the augmented output. Other blocks retain their source encoding.
+
+```python
+from linear_dag import augment_rare_variants_file
+
+stats = augment_rare_variants_file("compressed_blocks.h5", "carriers.tsv", "augmented.h5")
+```
+
 ## Propagation to the triangular solvers
 
 A LinearARG represents a genotype matrix through triangular solves involving $I-A$. Both forward and reverse products traverse the graph in topological order. Removing `data` means that the solvers must obtain weights from the implicit-one representation without adding an expensive lookup to every edge.

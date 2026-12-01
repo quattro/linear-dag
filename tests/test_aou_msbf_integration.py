@@ -4,9 +4,10 @@ import pytest
 from linear_dag import augment_rare_variants_file, LinearARG
 
 
+@pytest.mark.parametrize("compressed", [False, True])
 @pytest.mark.parametrize("method", ["legacy", "msbf"])
 @pytest.mark.parametrize("policy", ["existing_then_batch", "batch_only", "none"])
-def test_augment_native_multiallelic_graph(test_data_dir, tmp_path, method, policy):
+def test_augment_native_multiallelic_graph(test_data_dir, tmp_path, method, policy, compressed):
     original, genotypes = LinearARG.from_vcf(
         test_data_dir / "multiallelic_split.vcf",
         split_multiallelics=True,
@@ -15,7 +16,9 @@ def test_augment_native_multiallelic_graph(test_data_dir, tmp_path, method, poli
     )
     input_h5 = tmp_path / "input.h5"
     output_h5 = tmp_path / "augmented.h5"
-    original.add_individual_nodes().write(input_h5, block_info={"chrom": "1", "start": 1, "end": 1000})
+    graph = original.add_individual_nodes()
+    assert -1 in graph.A.nonunit_values
+    graph.write(input_h5, block_info={"chrom": "1", "start": 1, "end": 1000}, compress_edge_weights=compressed)
     carriers = tmp_path / "carriers.tsv"
     carriers.write_text(
         "CHROM\tPOS\tID\tREF\tALT\tIID\tDOSAGE\n"
