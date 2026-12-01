@@ -11,7 +11,7 @@ from scipy.sparse import csc_matrix
 
 from linear_dag import pipeline
 from linear_dag.core.lineararg import LinearARG
-from linear_dag.genotype import read_vcf
+from linear_dag.genotype import read_vcf, write_vcf_to_hdf5
 
 
 @pytest.mark.parametrize("step2_method,step3_method", list(itertools.product(["legacy", "msbf"], repeat=2)))
@@ -66,6 +66,44 @@ def test_multistep_methods_preserve_real_genotypes(tmp_path, test_data_dir, step
     other = "legacy" if step3_method == "msbf" else "msbf"
     with pytest.raises(ValueError, match="separate output directory"):
         pipeline.msc_step3(jobs, 0, recombination_method=other)
+
+
+@pytest.mark.parametrize("step2_method", ["legacy", "msbf"], ids=["step2-legacy", "step2-msbf"])
+@pytest.mark.parametrize("step3_method", ["legacy", "msbf"], ids=["step3-legacy", "step3-msbf"])
+def test_singleton_only_partition_preserves_dosages(tmp_path, step2_method, step3_method):
+    region = "1:100-110"
+    partition = f"0_{region}"
+    vcf = tmp_path / "singletons.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=1,length=1000000>\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\tS3\tS4\n"
+        "1\t100\ta\tA\tG\t.\tPASS\t.\tGT\t0|1\t0|0\t0|0\t0|0\n"
+        "1\t110\tb\tA\tC\t.\tPASS\t.\tGT\t0|0\t1|0\t0|0\t0|0\n"
+    )
+    (tmp_path / "genotype_matrices").mkdir()
+    (tmp_path / "variant_metadata").mkdir()
+    variants = write_vcf_to_hdf5(vcf, tmp_path / "genotype_matrices" / f"{partition}.h5")
+    variants.write_csv(tmp_path / "variant_metadata" / f"{partition}.txt", separator=" ")
+    pipeline.run_forward_backward(str(tmp_path), "", partition)
+    jobs = tmp_path / "job_metadata.parquet"
+    pl.DataFrame(
+        {"small_job_id": [0], "large_job_id": [0], "small_region": [region], "large_region": [region]}
+    ).write_parquet(jobs, metadata={"out": str(tmp_path), "mount_point": ""})
+
+    pipeline.msc_step2(jobs, 0, recombination_method=step2_method)
+    with h5py.File(tmp_path / "brick_graph_partitions" / f"{partition}.h5", "r") as graph:
+        assert graph["sample_indices"].shape == (8,)
+        assert graph["variant_indices"].shape == (2,)
+        assert graph["indices"].size == 0
+
+    pipeline.msc_step3(jobs, 0, recombination_method=step3_method)
+    restored = LinearARG.read(tmp_path / "linear_args" / f"{partition}.h5", block=region)
+    expected = np.zeros((8, 2), dtype=int)
+    expected[1, 0] = 1  # S1's second haplotype carries a.
+    expected[2, 1] = 1  # S2's first haplotype carries b.
+    np.testing.assert_array_equal(restored @ np.eye(2), expected)
 
 
 def test_unannotated_outputs_are_treated_as_legacy(tmp_path):
