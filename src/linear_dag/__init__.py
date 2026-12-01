@@ -12,8 +12,10 @@ from .core import (
     linear_arg_from_genotypes as linear_arg_from_genotypes,
     LinearARG as LinearARG,
     list_blocks as list_blocks,
+    OneSparseMatrix as OneSparseMatrix,
     ParallelOperator as ParallelOperator,
 )
+from .edge_weights import decompress_edge_weights_file as decompress_edge_weights_file
 from .genotype import (
     apply_maf_threshold as apply_maf_threshold,
     binarize as binarize,

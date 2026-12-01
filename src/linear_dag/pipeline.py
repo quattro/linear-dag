@@ -14,10 +14,16 @@ import numpy as np
 import polars as pl
 import scipy.sparse as sp
 
-from .core.brick_graph import BrickGraph, get_graph_statistics, merge_brick_graphs_into, read_graph_from_disk
+from .core.brick_graph import (
+    BrickGraph,
+    get_graph_statistics,
+    merge_brick_graphs,
+    merge_brick_graphs_into,
+    read_graph_from_disk,
+)
 from .core.lineararg import LinearARG, make_triangular, remove_degree_zero_nodes
 from .core.one_summed_cy import linearize_brick_graph
-from .core.recombination import Recombination
+from .core.recombination_methods import _recombination_class
 from .genotype import write_vcf_to_hdf5
 from .memory_logger import MemoryLogger
 
@@ -46,6 +52,16 @@ def _peak_memory_mb() -> float:
     return maximum_rss / (1024 * 1024) if sys.platform == "darwin" else maximum_rss / 1024
 
 
+def _check_cached_recombination_method(path, method):
+    with h5py.File(path, "r") as handle:
+        saved_method = handle.attrs.get("recombination_method", "legacy")
+    if saved_method != method:
+        raise ValueError(
+            f"Existing output {path} uses recombination method {saved_method!r}, "
+            f"but {method!r} was requested. Use a separate output directory to change algorithms."
+        )
+
+
 def compress_vcf(
     input_vcf: Union[str, PathLike],
     output_h5: Union[str, PathLike],
@@ -58,6 +74,7 @@ def compress_vcf(
     add_individual_nodes: bool = False,
     logger: Optional[Union[logging.Logger, MemoryLogger]] = None,
     split_multiallelics: bool = False,
+    recombination_method: str = "legacy",
 ):
     """Compress a VCF file into a [`linear_dag.core.lineararg.LinearARG`][] HDF5 file.
 
@@ -72,6 +89,7 @@ def compress_vcf(
 
     **Arguments:**
 
+    - `recombination_method`: "legacy" (default) or "msbf".
     - `input_vcf`: Input VCF/BCF path.
     - `output_h5`: Output HDF5 destination.
     - `region`: Optional `chrom:start-end` region string.
@@ -89,6 +107,7 @@ def compress_vcf(
 
     - `None`.
     """
+    _recombination_class(recombination_method)
     logger = _coerce_logger(logger, log_file="memory_usage.log")
     logger.info("Starting compression")
 
@@ -99,6 +118,7 @@ def compress_vcf(
 
     linarg = LinearARG.from_vcf(
         path=input_vcf,
+        recombination_method=recombination_method,
         region=region,
         include_samples=include_samples,
         flip_minor_alleles=flip_minor_alleles,
@@ -342,6 +362,7 @@ def msc_step2(
     jobs_metadata: Union[str, PathLike],
     small_job_id: int,
     logger: Optional[Union[logging.Logger, MemoryLogger]] = None,
+    recombination_method: str = "legacy",
 ):
     """Run multi-step compression step 2 for one small partition.
 
@@ -354,6 +375,7 @@ def msc_step2(
 
     **Arguments:**
 
+    - `recombination_method`: "legacy" (default) or "msbf".
     - `jobs_metadata`: Path to `job_metadata.parquet` emitted by `msc_step0`.
     - `small_job_id`: Small-partition job identifier.
 
@@ -365,6 +387,7 @@ def msc_step2(
 
     - `FileNotFoundError`: If required step-1 artifacts are missing.
     """
+    _recombination_class(recombination_method)
 
     logger = _coerce_logger(logger)
     job_meta = pl.read_parquet(jobs_metadata)
@@ -383,15 +406,25 @@ def msc_step2(
             )
         )
     if os.path.exists(f"{mount_point}{out}/brick_graph_partitions/{small_job_id}_{region}.h5"):
+        _check_cached_recombination_method(
+            f"{mount_point}{out}/brick_graph_partitions/{small_job_id}_{region}.h5", recombination_method
+        )
         logger.info(f"Brick graph for {small_job_id}_{region} already exists. Skipping.")
     else:
-        reduction_union_recom(out, mount_point, f"{small_job_id}_{region}", logger=logger)
+        reduction_union_recom(
+            out,
+            mount_point,
+            f"{small_job_id}_{region}",
+            logger=logger,
+            recombination_method=recombination_method,
+        )
 
 
 def msc_step3(
     jobs_metadata: Union[str, PathLike],
     large_job_id: int,
     logger: Optional[Union[logging.Logger, MemoryLogger]] = None,
+    recombination_method: str = "legacy",
 ):
     """Run multi-step compression step 3 for one large partition.
 
@@ -405,6 +438,7 @@ def msc_step3(
 
     **Arguments:**
 
+    - `recombination_method`: "legacy" (default) or "msbf".
     - `jobs_metadata`: Path to `job_metadata.parquet` emitted by `msc_step0`.
     - `large_job_id`: Large-partition job identifier.
 
@@ -416,6 +450,7 @@ def msc_step3(
 
     - `FileNotFoundError`: If required step-2 brick-graph artifacts are missing.
     """
+    _recombination_class(recombination_method)
 
     logger = _coerce_logger(logger)
     job_meta = pl.read_parquet(jobs_metadata)
@@ -427,6 +462,9 @@ def msc_step3(
     out = params["out"]
 
     if os.path.exists(f"{mount_point}{out}/linear_args/{large_job_id}_{large_region}.h5"):
+        _check_cached_recombination_method(
+            f"{mount_point}{out}/linear_args/{large_job_id}_{large_region}.h5", recombination_method
+        )
         logger.info(f"Linear ARG for {large_job_id}_{large_region} already exists. Skipping.")
         return
 
@@ -453,9 +491,17 @@ def msc_step3(
     if len(partition_identifiers) == 0:
         with h5py.File(f"{out}/linear_args/{large_partition_identifier}.h5", "w") as f:
             f.attrs["is_empty"] = True
+            f.attrs["recombination_method"] = recombination_method
         return
 
-    merge(out, mount_point, partition_identifiers, large_partition_identifier, logger=logger)
+    merge(
+        out,
+        mount_point,
+        partition_identifiers,
+        large_partition_identifier,
+        logger=logger,
+        recombination_method=recombination_method,
+    )
 
 
 def msc_step4(
@@ -861,6 +907,7 @@ def reduction_union_recom(
     mount_point,
     partition_identifier,
     logger: Optional[Union[logging.Logger, MemoryLogger]] = None,
+    recombination_method: str = "legacy",
 ):
     """Build one recombination-aware brick-graph partition from step-1 artifacts.
 
@@ -873,7 +920,10 @@ def reduction_union_recom(
 
         Empty genotype partitions short-circuit to an empty output marker under
         `brick_graph_partitions/`.
+
+    `recombination_method` selects "legacy" (default) or "msbf".
     """
+    recombination_cls = _recombination_class(recombination_method)
     os.makedirs(f"{out}/logs/", exist_ok=True)
     os.makedirs(f"{out}/brick_graph_partitions/", exist_ok=True)
 
@@ -886,6 +936,7 @@ def reduction_union_recom(
         if is_empty:
             with h5py.File(f"{out}/brick_graph_partitions/{partition_identifier}.h5", "w") as f:
                 f.attrs["is_empty"] = True
+                f.attrs["recombination_method"] = recombination_method
             return None
         n, m = f["shape"][:]
         genotype_indptr = f["indptr"][:]
@@ -907,7 +958,8 @@ def reduction_union_recom(
 
     logger.info("Combining nodes and computing reduction union")
     t3 = time.time()
-    packed_edges, inference_variant_indices = BrickGraph.combine_graphs_packed(
+    combine = BrickGraph.combine_graphs_packed if recombination_method == "legacy" else BrickGraph.combine_graphs
+    graph_input, inference_variant_indices = combine(
         forward_graph,
         backward_graph,
         len(inference_columns),
@@ -920,10 +972,13 @@ def reduction_union_recom(
     t4 = time.time()
     logger.info(f"Combined nodes and computed reduction union in {np.round(t4 - t3, 3)} seconds")
 
-    logger.info("Finding recombinations")
+    logger.info("Finding recombinations (%s)", recombination_method)
     t5 = time.time()
-    recom = Recombination.from_packed_edges(packed_edges)
-    del packed_edges
+    if recombination_method == "legacy":
+        recom = recombination_cls.from_packed_edges(graph_input)
+    else:
+        recom = recombination_cls.from_graph(graph_input)
+    del graph_input
     for i in sample_indices:
         assert len(list(recom.successors(int(i)))) == 0
     recom.find_recombinations()
@@ -939,6 +994,7 @@ def reduction_union_recom(
 
     logger.info("Saving brick graph")
     with h5py.File(f"{out}/brick_graph_partitions/{partition_identifier}.h5", "w") as f:
+        f.attrs["recombination_method"] = recombination_method
         f.attrs["n"] = num_nodes
         f.create_dataset("indptr", data=indptr, compression="gzip", shuffle=True)
         f.create_dataset("indices", data=indices, compression="gzip", shuffle=True)
@@ -965,13 +1021,17 @@ def infer_brick_graph(
     mount_point,
     partition_identifier,
     logger: Optional[Union[logging.Logger, MemoryLogger]] = None,
+    recombination_method: str = "legacy",
 ):
     """Infer a brick graph directly from one genotype-matrix partition.
 
     This is a single-shot alternative to the forward/backward plus
     reduction-union route. It loads the partition genotype matrix, infers a
     brick graph, inserts recombinations, and writes the resulting partition.
+
+    `recombination_method` selects "legacy" (default) or "msbf".
     """
+    recombination_cls = _recombination_class(recombination_method)
     os.makedirs(f"{out}/logs/", exist_ok=True)
     os.makedirs(f"{out}/brick_graph_partitions/", exist_ok=True)
 
@@ -987,8 +1047,8 @@ def infer_brick_graph(
     brick_graph, sample_indices, variant_indices = BrickGraph.from_genotypes(genotypes)
     t3 = time.time()
     logger.info(f"Brick graph inferred in {np.round(t3 - t2, 3)} seconds")
-    logger.info("Finding recombinations")
-    recom = Recombination.from_graph(brick_graph)
+    logger.info("Finding recombinations (%s)", recombination_method)
+    recom = recombination_cls.from_graph(brick_graph)
     recom.find_recombinations()
     t4 = time.time()
     logger.info(f"Recombinations found in {np.round(t4 - t3, 3)} seconds")
@@ -996,6 +1056,7 @@ def infer_brick_graph(
 
     logger.info("Saving brick graph")
     with h5py.File(f"{out}/brick_graph_partitions/{partition_identifier}.h5", "w") as f:
+        f.attrs["recombination_method"] = recombination_method
         f.attrs["n"] = adj_mat.shape[0]
         f.create_dataset("indptr", data=adj_mat.indptr, compression="gzip", shuffle=True)
         f.create_dataset("indices", data=adj_mat.indices, compression="gzip", shuffle=True)
@@ -1015,6 +1076,7 @@ def merge(
     partition_identifiers,
     partition_identifier,
     logger: Optional[Union[logging.Logger, MemoryLogger]] = None,
+    recombination_method: str = "legacy",
 ):
     """Merge brick-graph partitions into one large-partition LinearARG.
 
@@ -1022,7 +1084,10 @@ def merge(
     reinfers recombinations on the merged graph, linearizes the result, loads
     variant metadata and flip vectors, and writes the final large-partition
     [`linear_dag.core.lineararg.LinearARG`][].
+
+    `recombination_method` selects "legacy" (default) or "msbf".
     """
+    recombination_cls = _recombination_class(recombination_method)
 
     os.makedirs(f"{out}/logs/", exist_ok=True)
     os.makedirs(f"{out}/linear_args/", exist_ok=True)
@@ -1035,39 +1100,42 @@ def merge(
     num_samples, number_of_nodes, number_of_edges = get_graph_statistics(brick_graph_dir, partition_identifiers)
     edge_capacity = max(number_of_edges + 2, (5 * number_of_edges + 3) // 4)
     node_capacity = number_of_nodes + number_of_edges // 4 + 1
-    merged_graph_recom = Recombination(node_capacity, edge_capacity)
-    merged_graph_recom._limit_initial_edge_capacity(number_of_edges + 2)
-    variant_indices, num_samples, merged_number_of_nodes, merged_number_of_edges = merge_brick_graphs_into(
-        merged_graph_recom,
-        brick_graph_dir,
-        partition_identifiers,
-        num_samples,
-        number_of_nodes,
-    )
-    if merged_number_of_nodes != number_of_nodes or merged_number_of_edges != number_of_edges:
-        raise ValueError("Merged graph size does not match partition metadata")
+    if recombination_method == "legacy":
+        merged_graph_recom = recombination_cls(node_capacity, edge_capacity)
+        merged_graph_recom._limit_initial_edge_capacity(number_of_edges + 2)
+        variant_indices, num_samples, merged_number_of_nodes, merged_number_of_edges = merge_brick_graphs_into(
+            merged_graph_recom, brick_graph_dir, partition_identifiers, num_samples, number_of_nodes
+        )
+        if merged_number_of_nodes != number_of_nodes or merged_number_of_edges != number_of_edges:
+            raise ValueError("Merged graph size does not match partition metadata")
+    else:
+        merged_graph, variant_indices, num_samples, _ = merge_brick_graphs(brick_graph_dir, partition_identifiers)
+        edge_capacity = merged_graph.max_edges
     t2 = time.time()
     logger.info(f"Brick graphs merged in {np.round(t2 - t1, 3)} seconds")
     logger.info(
         "Step 3 graph capacity - active_edges: %s, reserved_edges: %s, fill_ratio: %.3f",
-        merged_number_of_edges,
+        number_of_edges,
         edge_capacity,
-        merged_number_of_edges / edge_capacity if edge_capacity else 0.0,
+        number_of_edges / edge_capacity if edge_capacity else 0.0,
     )
 
-    logger.info("Finding recombinations")
+    logger.info("Finding recombinations (%s)", recombination_method)
     t3 = time.time()
-    merged_graph_recom.compute_cliques()
-    # Match the previous merge-then-copy heap extent. Extra reserved graph
-    # slots are for linearization and must not perturb equal-priority heap ties.
-    merged_graph_recom.collect_cliques(number_of_edges + 2)
+    if recombination_method == "legacy":
+        merged_graph_recom.compute_cliques()
+        merged_graph_recom.collect_cliques(number_of_edges + 2)
+    else:
+        merged_graph_recom = recombination_cls.from_graph(merged_graph)
+        del merged_graph
     merged_graph_recom.find_recombinations()
-    if merged_graph_recom.max_edges != number_of_edges + 2:
+    if recombination_method == "legacy" and merged_graph_recom.max_edges != number_of_edges + 2:
         raise RuntimeError("Recombination exceeded its two-edge working reserve")
     t4 = time.time()
     logger.info(f"Recombinations found in {np.round(t4 - t3, 3)} seconds")
-    merged_graph_recom.release_workspace()
-    merged_graph_recom._activate_initial_edge_reserve()
+    if recombination_method == "legacy":
+        merged_graph_recom.release_workspace()
+        merged_graph_recom._activate_initial_edge_reserve()
     logger.info("Linearizing brick graph")
     t5 = time.time()
     A = sp.csc_matrix(linearize_brick_graph(merged_graph_recom))
@@ -1120,6 +1188,8 @@ def merge(
     }
 
     linarg.write(f"{out}/linear_args/{partition_identifier}.h5", block_info=block)
+    with h5py.File(f"{out}/linear_args/{partition_identifier}.h5", "a") as f:
+        f.attrs["recombination_method"] = recombination_method
     logger.info("Computing linear ARG stats")
     get_linarg_stats(out, mount_point, partition_identifiers, partition_identifier, linarg)
 

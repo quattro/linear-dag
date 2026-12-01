@@ -11,7 +11,7 @@ from linear_dag import augment_rare_variants_file, LinearARG, read_rare_variant_
 from linear_dag.rare_variants import _repack_hdf5_file
 
 
-def _write_small_block(path, iids=None):
+def _write_small_block(path, iids=None, compressed=False):
     # Variant 100 is carried on the first haplotype. Sample nodes are trailing
     # nodes in reverse row order, matching the LinearARG storage invariant.
     adjacency = csc_matrix(
@@ -26,11 +26,11 @@ def _write_small_block(path, iids=None):
         variants=pl.DataFrame({"CHROM": ["1"], "POS": [100], "ID": ["existing"], "REF": ["A"], "ALT": ["G"]}).lazy(),
         iids=pl.Series(iids or ["iid1", "iid1", "iid2", "iid2"]),
     ).add_individual_nodes()
-    linarg.write(path, block_info={"chrom": "1", "start": 1, "end": 1000})
+    linarg.write(path, block_info={"chrom": "1", "start": 1, "end": 1000}, compress_edge_weights=compressed)
     return linarg
 
 
-def _write_existing_doubleton_block(path):
+def _write_existing_doubleton_block(path, compressed=False):
     # The existing variant node has exactly two descendant haplotypes: the
     # first haplotype from each of the two individuals.
     adjacency = csc_matrix(
@@ -45,7 +45,7 @@ def _write_existing_doubleton_block(path):
         variants=pl.DataFrame({"CHROM": ["1"], "POS": [100], "ID": ["existing"], "REF": ["A"], "ALT": ["G"]}).lazy(),
         iids=pl.Series(["iid1", "iid2"]),
     ).add_individual_nodes()
-    linarg.write(path, block_info={"chrom": "1", "start": 1, "end": 1000})
+    linarg.write(path, block_info={"chrom": "1", "start": 1, "end": 1000}, compress_edge_weights=compressed)
     return linarg
 
 
@@ -108,11 +108,13 @@ def test_augment_rare_variants_file_preserves_diploid_dosage(tmp_path):
         assert "nonunique_indices" not in group
 
 
-def test_singletons_add_no_graph_nodes_or_edges(tmp_path):
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("policy", ["existing_then_batch", "batch_only", "none"])
+def test_singletons_add_no_graph_nodes_or_edges(tmp_path, compressed, policy):
     input_h5 = tmp_path / "input.h5"
     output_h5 = tmp_path / "output.h5"
     carrier_table = tmp_path / "carriers.tsv"
-    _write_small_block(input_h5)
+    _write_small_block(input_h5, compressed=compressed)
     carrier_table.write_text(
         "CHROM\tPOS\tID\tREF\tALT\tIID\tDOSAGE\n1\t150\tfirst\tG\tA\tiid2\t1\n1\t151\tsecond\tT\tC\tiid2\t1\n"
     )
@@ -122,7 +124,7 @@ def test_singletons_add_no_graph_nodes_or_edges(tmp_path):
         original_n = int(handle[block].attrs["n"])
         original_entries = int(handle[block].attrs["n_entries"])
 
-    stats = augment_rare_variants_file(input_h5, carrier_table, output_h5)
+    stats = augment_rare_variants_file(input_h5, carrier_table, output_h5, reuse_policy=policy)
 
     assert stats.variants_added == 2
     assert stats.direct_singletons == 2
@@ -208,17 +210,21 @@ def test_augmentation_accepts_deployed_haplotype_iids(linarg_h5_path, first_bloc
     assert metadata.get_column("CHROM")[column] == output_chrom
 
 
-def test_chromosome_normalization_prevents_duplicate_alleles(tmp_path):
+@pytest.mark.parametrize("compressed", [False, True])
+def test_chromosome_normalization_prevents_duplicate_alleles(tmp_path, compressed):
     input_h5 = tmp_path / "input.h5"
     output_h5 = tmp_path / "output.h5"
     carrier_table = tmp_path / "carriers.tsv"
-    _write_small_block(input_h5)
+    _write_small_block(input_h5, compressed=compressed)
     with h5py.File(input_h5, "r+") as handle:
         handle["1:1-1000"]["CHROM"][0] = "chr1"
     carrier_table.write_text("CHROM\tPOS\tID\tREF\tALT\tIID\tDOSAGE\n1\t100\tduplicate\tA\tG\tiid1\t1\n")
 
+    source_bytes = input_h5.read_bytes()
     with pytest.raises(ValueError, match="already exists"):
         augment_rare_variants_file(input_h5, carrier_table, output_h5)
+    assert input_h5.read_bytes() == source_bytes
+    assert set(tmp_path.iterdir()) == {input_h5, carrier_table}
 
 
 def test_augmentation_rejects_nonpaired_haplotype_iids(tmp_path):
@@ -253,10 +259,17 @@ def test_augmentation_updates_threshold_counts(tmp_path):
             np.array([0, 2]),
         )
 
-def test_doubleton_reuse_policies_separate_existing_and_within_run_reuse(tmp_path):
+@pytest.mark.parametrize("compressed", [False, True])
+def test_doubleton_reuse_policies_separate_existing_and_within_run_reuse(tmp_path, compressed):
     input_h5 = tmp_path / "input.h5"
     carrier_table = tmp_path / "carriers.tsv"
-    original = _write_existing_doubleton_block(input_h5)
+    original = _write_existing_doubleton_block(input_h5, compressed=compressed)
+    original.write(input_h5, block_info={"chrom": "2", "start": 1, "end": 1000}, compress_edge_weights=True)
+    with h5py.File(input_h5, "r+") as handle:
+        provenance = handle.create_group("provenance")
+        provenance.attrs["run"] = "original"
+        provenance.create_dataset("indptr", data=[0])
+    source_bytes = input_h5.read_bytes()
     carrier_table.write_text(
         "CHROM\tPOS\tID\tREF\tALT\tIID\tDOSAGE\n"
         "1\t150\tfirst\tG\tA\tiid1\t1\n"
@@ -318,12 +331,19 @@ def test_doubleton_reuse_policies_separate_existing_and_within_run_reuse(tmp_pat
         haplotypes = augmented @ np.eye(augmented.shape[1])
         diploid_outputs[policy] = haplotypes[0::2] + haplotypes[1::2]
         with h5py.File(output_h5, "r") as handle:
+            assert handle["provenance"].attrs["run"] == "original"
+            assert handle["2:1-1000"].attrs["edge_weight_encoding"] == "one_sparse_v1"
+            group = handle["1:1-1000"]
+            assert "data" in group
+            assert "nonunit_edge_indices" not in group and "nonunit_values" not in group
+            assert "edge_weight_encoding" not in group.attrs
             assert handle.attrs["rare_variant_reuse_policy"] == policy
             assert handle["1:1-1000"].attrs["rare_variant_reuse_policy"] == policy
 
+    assert input_h5.read_bytes() == source_bytes
     for output in diploid_outputs.values():
         np.testing.assert_array_equal(output, diploid_outputs["existing_then_batch"])
-    assert diploid_outputs["existing_then_batch"].shape == (2, 3)
+    np.testing.assert_array_equal(diploid_outputs["existing_then_batch"], np.ones((2, 3)))
     assert original.shape == (4, 1)
 
 

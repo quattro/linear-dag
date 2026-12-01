@@ -1,5 +1,6 @@
 import h5py
 import numpy as np
+import pytest
 
 from scipy.sparse import csc_matrix, csr_matrix
 
@@ -48,6 +49,23 @@ def test_direct_recombination_merge_preserves_graph_order_and_linearization(tmp_
             num_nodes=6,
         )
 
+    _check_direct_recombination_merge(tmp_path, partition_ids, expected_heap_length=len(edges) * len(partition_ids) + 2)
+
+
+def test_direct_recombination_merge_outgrows_short_heap(tmp_path):
+    # These one-variant partitions create 289 edges. Factoring needs more
+    # than 291 heap entries but fits within the original 362 clique rows.
+    matrix = np.random.default_rng(83).integers(0, 2, size=(20, 30), dtype=np.int32)
+    samples = np.arange(1, matrix.shape[0] + 1)
+    partition_ids = [f"part{i}" for i in range(matrix.shape[1])]
+    for column, partition_id in enumerate(partition_ids):
+        edges = [(0, i + 1) for i in np.flatnonzero(matrix[:, column])]
+        _write_brick_graph(tmp_path / f"{partition_id}.h5", edges, samples, [0], len(samples) + 1)
+
+    _check_direct_recombination_merge(tmp_path, partition_ids, expected_heap_length=362)
+
+
+def _check_direct_recombination_merge(tmp_path, partition_ids, expected_heap_length):
     num_samples, num_nodes, num_edges = get_graph_statistics(str(tmp_path), partition_ids)
     merged, expected_variants, _, _ = merge_brick_graphs(str(tmp_path), partition_ids)
     expected = Recombination.from_graph(merged)
@@ -71,8 +89,11 @@ def test_direct_recombination_merge_preserves_graph_order_and_linearization(tmp_
 
     actual.compute_cliques()
     actual.collect_cliques(num_edges + 2)
+    assert len(actual.get_heap[1]) == num_edges + 2 < reserved_edges
     expected.find_recombinations()
     actual.find_recombinations()
+    assert len(actual.get_heap[1]) == expected_heap_length
+    assert len(actual.get_clique_rows) == reserved_edges
     assert actual.edge_list() == expected.edge_list()
     assert actual.number_of_nodes == expected.number_of_nodes
 
@@ -150,7 +171,11 @@ def test_remove_degree_zero_nodes_keeps_required_nodes_in_sorted_order():
     np.testing.assert_array_equal(sample_indices, np.array([3]))
 
 
-def test_native_multiallelic_step1_artifact_survives_optimized_steps2_and3(test_data_dir, tmp_path):
+@pytest.mark.parametrize("step2_method", ["legacy", "msbf"])
+@pytest.mark.parametrize("step3_method", ["legacy", "msbf"])
+def test_native_multiallelic_step1_artifact_survives_optimized_steps2_and3(
+    test_data_dir, tmp_path, step2_method, step3_method
+):
     partition_id = "0_1:100-160"
     output_id = "0_1:100-160"
     genotype_dir = tmp_path / "genotype_matrices"
@@ -164,8 +189,8 @@ def test_native_multiallelic_step1_artifact_survives_optimized_steps2_and3(test_
     variant_info.write_csv(metadata_dir / f"{partition_id}.txt", separator=" ")
 
     run_forward_backward(str(tmp_path), "", partition_id)
-    reduction_union_recom(str(tmp_path), "", partition_id)
-    merge(str(tmp_path), "", [partition_id], output_id)
+    reduction_union_recom(str(tmp_path), "", partition_id, recombination_method=step2_method)
+    merge(str(tmp_path), "", [partition_id], output_id, recombination_method=step3_method)
 
     expected_genotypes, expected_flip, expected_variants, _ = read_vcf(
         vcf_path,

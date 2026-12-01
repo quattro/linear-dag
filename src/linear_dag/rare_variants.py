@@ -33,6 +33,8 @@ import numpy as np
 
 from scipy.sparse import csc_matrix
 
+from .edge_weights import _block_names, _decompress_block_edge_weights
+
 try:  # Register Blosc filters when the source LinearARG uses them.
     import hdf5plugin  # noqa: F401
 except ImportError:
@@ -216,10 +218,6 @@ def _read_carrier_table(path: Path) -> list[RareVariant]:
     return sorted(result, key=lambda v: (*v.allele_key, v.variant_id))
 
 
-def _block_names(h5: h5py.File) -> list[str]:
-    return [name for name in h5 if name != "iids" and isinstance(h5[name], h5py.Group)]
-
-
 def _chrom_equal(left: object, right: str) -> bool:
     return _normalize_chromosome(left) == _normalize_chromosome(right)
 
@@ -341,7 +339,7 @@ def _expand_graph(
 ) -> tuple[csc_matrix, np.ndarray, list[int]]:
     """Insert mutation nodes immediately before the trailing sample nodes."""
     if not signatures:
-        return A, np.arange(A.shape[0], dtype=np.int64), []
+        return A, np.arange(A.shape[0], dtype=np.int32), []
     # The previous COO round-trip both sorted column indices and combined any
     # duplicates. Preserve that behavior without materializing Python lists
     # for every graph edge.
@@ -858,7 +856,11 @@ def _augment_file(
             assignments = _assign_variants_to_blocks(h5, variants)
             total.block_assignment_seconds = time.perf_counter() - block_assignment_started
             for block, block_variants in assignments.items():
-                total.add(_augment_block(h5[block], block_variants, iids, reuse_policy=reuse_policy))
+                group = h5[block]
+                if group.file != h5:
+                    raise ValueError(f"cannot augment external block {block!r}")
+                _decompress_block_edge_weights(group)
+                total.add(_augment_block(group, block_variants, iids, reuse_policy=reuse_policy))
             h5.attrs["rare_variant_phase_method"] = _phase_method(reuse_policy)
             h5.attrs["rare_variant_reuse_policy"] = reuse_policy
             h5.attrs["rare_variant_phase_is_inferred"] = False
@@ -925,6 +927,8 @@ def augment_rare_variants_file(
     The output is assembled under a temporary name, repacked into a compact
     HDF5 container, and atomically installed only after every block succeeds.
     An output path that already exists when augmentation begins is rejected.
+    Blocks receiving variants use explicit CSC weights in the output, including
+    blocks whose source used the optional `one_sparse_v1` encoding.
 
     !!! info
 

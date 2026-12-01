@@ -11,3 +11,5 @@ genotype matrices into linearized graph form.
 ::: linear_dag.LinearARG
     options:
         show_bases: true
+
+::: linear_dag.decompress_edge_weights_file
