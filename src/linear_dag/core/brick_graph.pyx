@@ -815,6 +815,8 @@ cpdef tuple merge_brick_graphs(str brick_graph_dir, list partition_identifiers):
     cdef list variant_indices = []
     cdef list index_mapping = []
 
+    # Singleton variants can share isolated sample nodes that no edge will create.
+    result.initialize_all_nodes()
     for f in partition_identifiers:
 
         graph, samples, variants = read_brick_graph_h5(f'{brick_graph_dir}/{f}.h5')

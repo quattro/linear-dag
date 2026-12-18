@@ -1140,7 +1140,7 @@ def get_linarg_stats(out, mount_point, partition_identifiers, partition_identifi
         linarg.shape[1],
         genotypes_nnz,
         linarg.nnz,
-        np.round(genotypes_nnz / linarg.nnz, 3),
+        np.round(genotypes_nnz / linarg.nnz, 3) if linarg.nnz else (np.inf if genotypes_nnz else np.nan),
         np.all(allele_counts_from_genotype == allele_count_from_linarg),
     ]
     stats = [str(x) for x in stats]
