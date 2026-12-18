@@ -64,13 +64,19 @@ def spsolve_forward_triangular_one_sparse(A, b: np.ndarray) -> None:
     with nogil:
         for node_idx in range(num_nodes):
             source = b_view[node_idx]
+            # Apply each weight once. A unit contribution followed by a
+            # correction can overflow even when the weighted sum is finite.
+            while nonunit_idx < num_nonunit and nonunit_indices[nonunit_idx] < indptr[node_idx + 1]:
+                special_edge_idx = nonunit_indices[nonunit_idx]
+                while edge_idx < special_edge_idx:
+                    b_view[indices[edge_idx]] += source
+                    edge_idx += 1
+                b_view[indices[edge_idx]] += nonunit_values[nonunit_idx] * source
+                edge_idx += 1
+                nonunit_idx += 1
             while edge_idx < indptr[node_idx + 1]:
                 b_view[indices[edge_idx]] += source
                 edge_idx += 1
-            while nonunit_idx < num_nonunit and nonunit_indices[nonunit_idx] < indptr[node_idx + 1]:
-                special_edge_idx = nonunit_indices[nonunit_idx]
-                b_view[indices[special_edge_idx]] += (<double> nonunit_values[nonunit_idx] - 1.0) * source
-                nonunit_idx += 1
 
 
 def spsolve_backward_triangular_one_sparse(A, b: np.ndarray) -> None:
@@ -86,13 +92,17 @@ def spsolve_backward_triangular_one_sparse(A, b: np.ndarray) -> None:
 
     with nogil:
         for node_idx in range(num_nodes - 1, -1, -1):
+            while nonunit_idx >= 0 and nonunit_indices[nonunit_idx] >= indptr[node_idx]:
+                special_edge_idx = nonunit_indices[nonunit_idx]
+                while edge_idx - 1 > special_edge_idx:
+                    edge_idx -= 1
+                    b_view[node_idx] += b_view[indices[edge_idx]]
+                edge_idx -= 1
+                b_view[node_idx] += nonunit_values[nonunit_idx] * b_view[indices[edge_idx]]
+                nonunit_idx -= 1
             while edge_idx > indptr[node_idx]:
                 edge_idx -= 1
                 b_view[node_idx] += b_view[indices[edge_idx]]
-            while nonunit_idx >= 0 and nonunit_indices[nonunit_idx] >= indptr[node_idx]:
-                special_edge_idx = nonunit_indices[nonunit_idx]
-                b_view[node_idx] += (<double> nonunit_values[nonunit_idx] - 1.0) * b_view[indices[special_edge_idx]]
-                nonunit_idx -= 1
 
 
 def spsolve_forward_triangular_matmat(A: "csc_matrix", b: np.ndarray, nonunique_indices: np.ndarray, min_index_to_keep: int) -> None:
