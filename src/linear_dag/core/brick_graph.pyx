@@ -397,7 +397,7 @@ cdef class BrickGraph:
         cdef edge* e = v.first_out
         cdef node* w
         cdef long count = self.times_visited.get_element(v.index)
-        
+
         while e != NULL:
             w = e.v
             if w == predecessor:
@@ -440,7 +440,7 @@ cdef class BrickGraph:
 
     cdef node* partial_traversal2(self, int[:] leaves):
         """
-        Finds the lowest common ancestor of an array of leaves in the tree. 
+        Finds the lowest common ancestor of an array of leaves in the tree.
         For all descendants of the LCA, counts the number of leaves that are descended from them
         and stores the result in self.times_visited.
         """
@@ -450,10 +450,10 @@ cdef class BrickGraph:
         cdef node* u
         cdef node* v
         cdef node* lowest_common_ancestor = NULL
-        
+
         if num_leaves == 0:
             return <node*> NULL
-        
+
         for i in leaves:
             self.times_visited.set_element(i, 1)
 
@@ -693,7 +693,7 @@ cpdef DiGraph reduction_union(DiGraph forward_reduction, DiGraph backward_reduct
         if backward_reduction.is_node(node_index):
             current_node = &backward_reduction.nodes[node_index]
             add_nonredundant_neighbors(result, current_node, reachable_in_two_hops)
-        
+
         if not result.has_node(node_index):
             result.add_node(node_index)
 
