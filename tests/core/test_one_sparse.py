@@ -1,10 +1,33 @@
 import h5py
 import numpy as np
+import pytest
 
 from scipy.sparse import csc_matrix
 
 from linear_dag import LinearARG, OneSparseMatrix
 from linear_dag.association.blup import blup
+
+
+@pytest.mark.parametrize(
+    "weight",
+    [0.5, -(2**31) - 1, 2**31, 2**32, np.uint64(2**63), np.float32(2**31), np.inf, -np.inf, np.nan, 1 + 1j],
+)
+def test_from_csc_rejects_inexact_int32_weights(weight):
+    matrix = csc_matrix(([weight], ([1], [0])), shape=(2, 2))
+
+    with pytest.raises(ValueError, match="int32"):
+        OneSparseMatrix.from_csc(matrix)
+
+
+@pytest.mark.parametrize("dtype", [np.int32, np.int64, np.float64])
+def test_from_csc_roundtrips_int32_limits(dtype):
+    weights = np.array([-(2**31), 1, 2**31 - 1], dtype=dtype)
+    matrix = csc_matrix((weights, ([1, 2, 3], [0, 0, 0])), shape=(4, 4))
+
+    restored = OneSparseMatrix.from_csc(matrix).to_csc()
+
+    assert restored.data.dtype == np.int32
+    np.testing.assert_array_equal(restored.data, weights)
 
 
 def test_one_sparse_roundtrip_preserves_csc(linarg_h5_path, first_block_name):

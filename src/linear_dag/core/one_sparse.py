@@ -5,6 +5,25 @@ import numpy as np
 from scipy.sparse import csc_matrix
 
 
+def _int32_weights(values: np.ndarray) -> np.ndarray:
+    if not values.size:
+        return np.empty(0, dtype=np.int32)
+    if not np.can_cast(values.dtype, np.int32, casting="safe"):
+        message = "Edge weights must be exactly representable as int32"
+        if np.iscomplexobj(values):
+            if np.any(values.imag != 0):
+                raise ValueError(message)
+            values = values.real
+
+        # Compare Python scalars so float32 cannot round INT32_MAX up to 2**31.
+        limits = np.iinfo(np.int32)
+        if not (limits.min <= values.min().item() and values.max().item() <= limits.max):
+            raise ValueError(message)
+        if values.dtype.kind == "f" and np.any(values != np.trunc(values)):
+            raise ValueError(message)
+    return values.astype(np.int32, copy=False)
+
+
 @dataclass(frozen=True)
 class OneSparseMatrix:
     """CSC topology whose edge weights are implicitly one except for sparse exceptions.
@@ -62,6 +81,10 @@ class OneSparseMatrix:
         **Returns:**
 
         - A matrix retaining CSC topology and only non-unit edge weights.
+
+        **Raises:**
+
+        - `ValueError`: An edge weight cannot be represented exactly as `int32`.
         """
         matrix = matrix.tocsc(copy=False)
         data = np.asarray(matrix.data)
@@ -70,7 +93,7 @@ class OneSparseMatrix:
             indptr=np.asarray(matrix.indptr, dtype=np.int32).copy(),
             indices=np.asarray(matrix.indices, dtype=np.int32).copy(),
             nonunit_edge_indices=nonunit,
-            nonunit_values=np.asarray(data[nonunit], dtype=np.int32),
+            nonunit_values=_int32_weights(data[nonunit]),
             shape=matrix.shape,
         )
 
