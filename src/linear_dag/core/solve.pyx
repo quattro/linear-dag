@@ -13,7 +13,7 @@ from typing import Optional, Set
 
 def spsolve_forward_triangular(A: "csc_matrix", b: np.ndarray) -> None:
     """Solves the system (I-A)x = b in place, where A is a lower triangular zero-diagonal matrix."""
-    
+
     cdef int num_nodes = len(A.indptr) - 1
     cdef int node_idx
     cdef int edge_idx = 0
@@ -22,7 +22,7 @@ def spsolve_forward_triangular(A: "csc_matrix", b: np.ndarray) -> None:
     cdef int[:] indices = A.indices
     cdef int[:] data = A.data
     cdef double[:] b_view = b
-    
+
     with nogil:
         for node_idx in range(num_nodes):
             while edge_idx < indptr[node_idx + 1]:
@@ -31,11 +31,11 @@ def spsolve_forward_triangular(A: "csc_matrix", b: np.ndarray) -> None:
 
 def spsolve_backward_triangular(A: "csc_matrix", b: np.ndarray) -> None:
     """Solves the system (I-A)'x = b in place, where A is a lower triangular zero-diagonal matrix."""
-    
+
     cdef int num_nodes = len(A.indptr) - 1
     cdef int node_idx
     cdef int edge_idx = A.indptr[num_nodes]
-    
+
     cdef int[:] indptr = A.indptr
     cdef int[:] indices = A.indices
     cdef int[:] data = A.data
@@ -99,12 +99,12 @@ def spsolve_forward_triangular_matmat(A: "csc_matrix", b: np.ndarray, nonunique_
     """Solves (I-A)x' = b' in place, where A is a lower-triangular, zero-diagonal CSC matrix.
     Assumes that b is Fortran-contiguous. nonunique_indices is an array of length equal to A.shape[0] that
     maps each row/col of A (node) to a column of b. There can be multiple nodes mapped to the same column of b.
-    If two nodes i < j have the same nonunique index, then they must have segmented 
-    row neighbors (nonzeros in A[i,:] or A[j,:]): 
+    If two nodes i < j have the same nonunique index, then they must have segmented
+    row neighbors (nonzeros in A[i,:] or A[j,:]):
                     {neighbors of i} < i < {neighbors of j} < j
     The get_nonunique_indices_csc() function produces these indices (the identity mapping also works).
     """
-    
+
     if b.ndim == 1:
         b = b.reshape(1, -1)
 
@@ -118,10 +118,10 @@ def spsolve_forward_triangular_matmat(A: "csc_matrix", b: np.ndarray, nonunique_
         _spsolve_forward_triangular_matmat_float64(A.indptr, A.indices, A.data, b_copy, nonunique_indices, min_index_to_keep)
         b[:] = b_copy
 
-cdef void _spsolve_forward_triangular_matmat_float64(int[:] indptr, 
-                                                    int[:] indices, 
-                                                    int[:] data, 
-                                                    double[:, :] b_view, 
+cdef void _spsolve_forward_triangular_matmat_float64(int[:] indptr,
+                                                    int[:] indices,
+                                                    int[:] data,
+                                                    double[:, :] b_view,
                                                     int[:] nonunique_indices,
                                                     int min_index_to_keep,
                                                     ) noexcept nogil:
@@ -151,17 +151,17 @@ cdef void _spsolve_forward_triangular_matmat_float64(int[:] indptr,
 
             # Call the BLAS axpy routine for destination += alpha * source
             blas.daxpy(vector_length_ptr, alpha_ptr, source_ptr, inc_ptr, destination_ptr, inc_ptr)
-            
+
             edge_idx += 1
-        
+
         # Zero out the source vector, which can now represent a new node
         if node_idx < min_index_to_keep: # avoid zeroing out sample nodes, which can have individual nodes as children
             memset(source_ptr, 0, vector_bytes)
 
-cdef void _spsolve_forward_triangular_matmat_float32(int[:] indptr, 
-                                                    int[:] indices, 
-                                                    int[:] data, 
-                                                    float[:, :] b_view, 
+cdef void _spsolve_forward_triangular_matmat_float32(int[:] indptr,
+                                                    int[:] indices,
+                                                    int[:] data,
+                                                    float[:, :] b_view,
                                                     int[:] nonunique_indices,
                                                     int min_index_to_keep,
                                                     ) noexcept nogil:
@@ -178,7 +178,7 @@ cdef void _spsolve_forward_triangular_matmat_float32(int[:] indptr,
 
     # Get a pointer to the underlying data of b_view
     cdef float* source_ptr
-    cdef float* destination_ptr 
+    cdef float* destination_ptr
 
     for node_idx in range(num_nodes):
         if edge_idx == indptr[node_idx + 1]:
@@ -191,7 +191,7 @@ cdef void _spsolve_forward_triangular_matmat_float32(int[:] indptr,
 
             # Call the BLAS axpy routine for destination += alpha * source
             blas.saxpy(vector_length_ptr, alpha_ptr, source_ptr, inc_ptr, destination_ptr, inc_ptr)
-            
+
             edge_idx += 1
 
         # Zero out the source vector, which can now represent a new node
@@ -208,14 +208,14 @@ def spsolve_backward_triangular_matmat(
     """Solves (I-A)'x' = b' in place, where A is a lower-triangular, zero-diagonal CSR matrix.
     Assumes that b is Fortran-contiguous. nonunique_indices is an array of length equal to A.shape[0] that
     maps each row/col of A (node) to a column of b. There can be multiple nodes mapped to the same column of b.
-    If two nodes i < j have the same nonunique index, then they must have segmented 
-    row neighbors (nonzeros in A[i,:] or A[j,:]): 
+    If two nodes i < j have the same nonunique index, then they must have segmented
+    row neighbors (nonzeros in A[i,:] or A[j,:]):
                     {neighbors of i} < i < {neighbors of j} < j
     The get_nonunique_indices_csc() function produces these indices (the identity mapping also works)."""
-    
+
     if b.ndim == 1:
         b = b.reshape(1, -1)
-    
+
     if stop_at_node is not None:
         _spsolve_backward_triangular_matmat_node_limit(A, b, nonunique_indices, min_index_to_keep, stop_at_node)
         return
@@ -375,7 +375,7 @@ cdef void _spsolve_backward_triangular_matmat_float64(
 
     # Pointers into b_view
     cdef double* source_ptr
-    cdef double* destination_ptr 
+    cdef double* destination_ptr
 
     for node_idx in range(num_nodes - 1, -1, -1):
         if edge_idx == indptr[node_idx]:
@@ -383,10 +383,10 @@ cdef void _spsolve_backward_triangular_matmat_float64(
 
         destination_ptr = &b_view[0, nonunique_indices[node_idx]]
 
-        # Zero out the destination vector; its old values were for a different node 
+        # Zero out the destination vector; its old values were for a different node
         if node_idx < min_index_to_keep: # avoid zeroing out sample nodes, which can have individual nodes as children
             memset(destination_ptr, 0, vector_bytes)
-            
+
         while edge_idx > indptr[node_idx]:
             edge_idx -= 1
             alpha = <double> data[edge_idx]
@@ -395,7 +395,7 @@ cdef void _spsolve_backward_triangular_matmat_float64(
 
             # Call the BLAS axpy routine for destination += alpha * source
             blas.daxpy(vector_length_ptr, alpha_ptr, source_ptr, inc_ptr, destination_ptr, inc_ptr)
-        
+
 
 cdef void _spsolve_backward_triangular_matmat_float32(
                                                     int[:] indptr,
@@ -419,7 +419,7 @@ cdef void _spsolve_backward_triangular_matmat_float32(
 
     # Pointers into b_view
     cdef float* source_ptr
-    cdef float* destination_ptr 
+    cdef float* destination_ptr
 
     for node_idx in range(num_nodes - 1, -1, -1):
         if edge_idx == indptr[node_idx]:
@@ -427,7 +427,7 @@ cdef void _spsolve_backward_triangular_matmat_float32(
 
         destination_ptr = &b_view[0, nonunique_indices[node_idx]]
 
-        # Zero out the destination vector; its old values were for a different node 
+        # Zero out the destination vector; its old values were for a different node
         if node_idx < min_index_to_keep: # avoid zeroing out sample nodes, which can have individual nodes as children
             memset(destination_ptr, 0, vector_bytes)
 
@@ -776,15 +776,15 @@ cdef void _spsolve_backward_triangular_matmat_one_sparse_float32(
                 source_ptr = &b_view[0, nonunique_indices[indices[edge_idx]]]
                 blas.saxpy(&vector_length, &alpha, source_ptr, &inc, destination_ptr, &inc)
                 nonunit_idx -= 1
-        
 
-def add_at(destination: np.ndarray, 
-           indices: np.ndarray[int], 
+
+def add_at(destination: np.ndarray,
+           indices: np.ndarray[int],
            source: np.ndarray
            ) -> None:
     """
     Adds source values to destination at specified column indices.
-    Column j of `source` is added to column indices[j] of `destination`. 
+    Column j of `source` is added to column indices[j] of `destination`.
     """
     if destination.dtype != source.dtype:
         raise ValueError("Destination and source must have the same dtype")
@@ -811,7 +811,7 @@ cdef void _add_at_float64(double[:, :] dest_view, int[:] indices_view, double[:,
     cdef int n_rows = dest_view.shape[1]
     cdef int n_indices = indices_view.shape[0]
     cdef int col_idx, idx_pos, dest_idx
-    
+
     for idx_pos in range(n_indices):
         for col_idx in range(n_cols):
             dest_idx = indices_view[idx_pos]
@@ -822,7 +822,7 @@ cdef void _add_at_float32(float[:, :] dest_view, int[:] indices_view, float[:, :
     cdef int n_rows = dest_view.shape[1]
     cdef int n_indices = indices_view.shape[0]
     cdef int col_idx, idx_pos, dest_idx
-    
+
     for idx_pos in range(n_indices):
         for col_idx in range(n_cols):
             dest_idx = indices_view[idx_pos]
@@ -830,29 +830,29 @@ cdef void _add_at_float32(float[:, :] dest_view, int[:] indices_view, float[:, :
 
 cdef int[:] get_index_count(np.ndarray[int, ndim=1] indices, int num_nodes):
     """
-    Returns an array of length num_nodes whose entry i contains the count of 
+    Returns an array of length num_nodes whose entry i contains the count of
     occurrences of i in indices.
     """
     cdef int index
     cdef int[:] counts = np.zeros(num_nodes, dtype=np.int32)
-    
+
     for index in indices:
         if index >= num_nodes or index < 0:
             raise ValueError("Entrices of indices must belong to [0, num_nodes)")
         counts[index] += 1
-        
+
     return counts
 
 def get_nonunique_indices_csc(
-                        np.ndarray[int, ndim=1] indices, 
-                        np.ndarray[int, ndim=1] indptr, 
-                        np.ndarray[int, ndim=1] sample_indices, 
+                        np.ndarray[int, ndim=1] indices,
+                        np.ndarray[int, ndim=1] indptr,
+                        np.ndarray[int, ndim=1] sample_indices,
                         np.ndarray[int, ndim=1] variant_indices,
                         np.ndarray[int, ndim=1] individual_indices = None,
                         ) -> np.ndarray[int]:
     """
-    Obtains a non-unique index for each node, with the property that if two nodes i < j have the same 
-    nonunique index, then they have segmented row neighbors (nonzeros in A[i,:] or A[j,:]): 
+    Obtains a non-unique index for each node, with the property that if two nodes i < j have the same
+    nonunique index, then they have segmented row neighbors (nonzeros in A[i,:] or A[j,:]):
                     {neighbors of i} < i < {neighbors of j} < j
     Sample and variant nodes are assigned their own index, so that values computed for these
     nodes are not overwritten. `sample_indices` are assumed to be unique; `variant_indices` may be
@@ -876,7 +876,7 @@ def get_nonunique_indices_csc(
         for i in range(num_samples):
             result[sample_indices[i]] = i
         num_sample_nodes = num_samples
-    
+
     # One index is assigned per unique variant index (less than num_variants)
     cdef int node = -1
     cdef int next_index = num_sample_nodes - 1
@@ -885,7 +885,7 @@ def get_nonunique_indices_csc(
         next_index += (variant_indices[i] != node)
         result[variant_indices[i]] = next_index
         node = variant_indices[i]
-    
+
     cdef int num_unique = next_index + 1
     cdef InfiniteStack available = InfiniteStack()
     available.last = num_unique - 1
@@ -903,7 +903,7 @@ def get_nonunique_indices_csc(
                 available.push(result[indices[i]])
         if column_count[node] == 0 and result[node] >= num_unique:
             available.push(result[node])
-    
+
     return result
 
 def spinv_make_triangular(sparse_matrix: "csr_matrix") -> "csc_matrix":
@@ -1066,7 +1066,7 @@ def get_carriers(A: "csc_matrix", variant_indices: np.ndarray, num_samples: long
     cdef long i, j, k
     cdef long n = A.shape[0]
     cdef long translated_idx
-    
+
     j = 0
     k = 0  # counts sample indices found
     for i in range(len(indptrs) - 1):
@@ -1100,7 +1100,7 @@ cdef tuple _get_carriers(long[:] indices, long[:] indptrs, long[:] variants):
         visited.clear()
         _dfs(variants[i], leaves_visited, indices, indptrs, visited)
         result_indptrs[i + 1] = leaves_visited.length
-    
+
     cdef long n = leaves_visited.length
     cdef long[:] result_indices = np.zeros(n, dtype=np.int64)
     for i in range(n - 1, -1, -1):
@@ -1115,16 +1115,14 @@ cdef void _dfs(long node, Stack leaves_visited, long[:] indices, long[:] indptr,
     if visited.contains(node):
         return
     visited.add(node)
-    
+
     assert node < len(indptr)-1
     cdef long[:] neighbors = indices[indptr[node]:indptr[node+1]]
-    
+
     if len(neighbors) == 0:
         leaves_visited.push(node)
         return
-    
+
     cdef int i
     for i in range(len(neighbors)):
         _dfs(neighbors[i], leaves_visited, indices, indptr, visited)
-
-    
