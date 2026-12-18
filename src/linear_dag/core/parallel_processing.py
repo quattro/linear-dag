@@ -21,7 +21,7 @@ from .lineararg import (
     list_blocks,
     list_iids,
 )
-from .solve import spsolve_backward_triangular_matmat
+from .solve import spsolve_backward_triangular_matmat_one_sparse
 
 FLAGS = {
     "wait": 0,
@@ -674,7 +674,7 @@ class ParallelOperator(LinearOperator):
         work[:, individual_indices] = (2.0 * weights).T
         work[:, sample_indices] = -np.repeat(weights, 2, axis=0).T
 
-        spsolve_backward_triangular_matmat(
+        spsolve_backward_triangular_matmat_one_sparse(
             linarg.A,
             work,
             linarg.nonunique_indices,

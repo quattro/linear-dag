@@ -649,9 +649,7 @@ class LinearARG(LinearOperator):
         sample_nonunique_indices = self.nonunique_indices[self.sample_indices]
         return v[:, sample_nonunique_indices].T + np.sum(other[self.flip], axis=0)
 
-    def _rmatmat(
-        self, other: npt.ArrayLike, stop_before_individual_nodes: bool = False
-    ) -> npt.NDArray[np.number]:
+    def _rmatmat(self, other: npt.ArrayLike, stop_before_individual_nodes: bool = False) -> npt.NDArray[np.number]:
         if other.ndim == 1:
             other = other.reshape(1, -1)
         if other.shape[0] != self.shape[0]:
@@ -699,7 +697,8 @@ class LinearARG(LinearOperator):
             raise ValueError("Diploid dosage products require an even number of haplotype sample rows.")
         if other.shape[0] != self.shape[0] // 2:
             raise ValueError(
-                f"Incorrect dimensions for diploid matrix multiplication. Inputs had size {other.shape} and {self.shape}."
+                "Incorrect dimensions for diploid matrix multiplication. "
+                f"Inputs had size {other.shape} and {self.shape}."
             )
 
         self.calculate_nonunique_indices()
@@ -884,7 +883,7 @@ class LinearARG(LinearOperator):
                     shuffle=True,
                 )
             else:
-                data = self.A.to_csc().data if isinstance(self.A, OneSparseMatrix) else self.A.data
+                data = self.A.data
                 destination.create_dataset("data", data=data, compression=compression_option, shuffle=True)
             destination.create_dataset(
                 "variant_indices", data=self.variant_indices, compression=compression_option, shuffle=True
@@ -1028,7 +1027,7 @@ class LinearARG(LinearOperator):
                     compression=get_blosc_filter(compressed_A.nonunit_values),
                 )
             else:
-                data = self.A.to_csc().data if isinstance(self.A, OneSparseMatrix) else self.A.data
+                data = self.A.data
                 destination.create_dataset("data", data=data, compression=get_blosc_filter(data))
             destination.create_dataset(
                 "variant_indices", data=self.variant_indices, compression=get_blosc_filter(self.variant_indices)
@@ -1176,9 +1175,7 @@ class LinearARG(LinearOperator):
                 )
 
             if "data" in f:
-                A = OneSparseMatrix.from_csc(
-                    csc_matrix((f["data"][:], f["indices"][:], f["indptr"][:]), shape=shape)
-                )
+                A = OneSparseMatrix.from_csc(csc_matrix((f["data"][:], f["indices"][:], f["indptr"][:]), shape=shape))
             elif f.attrs.get("edge_weight_encoding") == "one_sparse_v1":
                 A = OneSparseMatrix(
                     indptr=np.asarray(f["indptr"][:], dtype=np.int32),
