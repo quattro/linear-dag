@@ -9,9 +9,9 @@ Heterozygous calls are pseudo-phased to minimize incremental graph storage.
 Singletons point directly to one deterministic haplotype sample node and add
 no graph nodes or edges. For doubletons, an existing rare-variant node is
 preferred, followed by a carrier pattern selected earlier in the same run.
-Remaining ties are deterministic. The result preserves diploid dosage, but
+Remaining ties are deterministic. The result preserves per-IID dosage, but
 the chosen rare-variant phase is not a biological inference. Input blocks must
-contain two adjacent haplotype rows for every diploid IID.
+share one haplotype axis with one or two adjacent rows per represented IID.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import time
 
 from collections import defaultdict
 from dataclasses import dataclass
-from itertools import product
+from itertools import groupby, product
 from pathlib import Path
 from typing import cast, Iterable, Literal, Sequence
 
@@ -64,7 +64,7 @@ def _allele_key(chrom: object, pos: int, ref: object, alt: object) -> tuple[str,
 
 @dataclass(frozen=True)
 class CarrierCall:
-    """One non-reference diploid call from a sparse carrier table.
+    """One non-reference carrier call from a sparse carrier table.
 
     !!! Example
 
@@ -157,23 +157,30 @@ def _phase_method(reuse_policy: ReusePolicy) -> str:
     return "direct_singletons_independent_doubletons"
 
 
+def _haplotype_rows(iids: Sequence[str], n_samples: int) -> dict[str, tuple[int, ...]]:
+    # Root iids persist the ploidy as run lengths, except for legacy files
+    # with a single identifier per diploid individual.
+    legacy = 2 * len(iids) == n_samples
+    if not legacy and len(iids) != n_samples:
+        raise ValueError(f"LinearARG has {n_samples} haplotypes but {len(iids)} IIDs")
+    rows = {}
+    offset = 0
+    for iid, run in groupby(iids):
+        ploidy = sum(1 for _ in run) * (2 if legacy else 1)
+        if not iid or iid in rows or ploidy > 2:
+            raise ValueError("Each IID must identify one haplotype or an adjacent pair of haplotypes")
+        rows[iid] = tuple(range(offset, offset + ploidy))
+        offset += ploidy
+    return rows
+
+
 def _diploid_iids(iids: Sequence[str], n_samples: int) -> list[str]:
-    """Normalize individual- or haplotype-aligned IDs to one IID per individual."""
-    if n_samples % 2:
-        raise ValueError(f"LinearARG has odd haplotype sample count {n_samples}; expected a diploid axis")
-    n_individuals = n_samples // 2
-    if len(iids) == n_individuals:
-        return list(iids)
-    if len(iids) == n_samples:
-        if any(iids[index] != iids[index + 1] for index in range(0, n_samples, 2)):
-            raise ValueError(
-                "haplotype-aligned LinearARG IIDs must repeat in adjacent pairs to recover diploid individuals"
-            )
-        return list(iids[0::2])
-    raise ValueError(
-        f"LinearARG has {n_samples} haplotypes but {len(iids)} IIDs; expected "
-        f"{n_individuals} individual IDs or {n_samples} adjacent-paired haplotype IDs"
-    )
+    # The standalone diploid benchmark tools still require paired rows.
+    rows = _haplotype_rows(iids, n_samples)
+    if len(rows) * 2 != n_samples:
+        raise ValueError("Expected two adjacent haplotypes per IID")
+    return list(rows)
+
 
 def _read_carrier_table(path: Path) -> list[RareVariant]:
     """Read and validate a sparse singleton/doubleton carrier table."""
@@ -302,15 +309,20 @@ def _capped_leaf_signatures(
     return result
 
 
-def _phase_candidates(variant: RareVariant, iid_to_index: dict[str, int]) -> list[tuple[int, ...]]:
+def _phase_candidates(
+    variant: RareVariant, iid_to_index: dict[str, tuple[int, ...]] | dict[str, int]
+) -> list[tuple[int, ...]]:
     fixed: list[int] = []
-    choices: list[tuple[int, int]] = []
+    choices: list[tuple[int, ...]] = []
     for call in variant.calls:
         if call.iid not in iid_to_index:
             raise ValueError(f"IID {call.iid!r} for allele {variant.allele_key} is absent from LinearARG")
-        individual = iid_to_index[call.iid]
-        haps = (2 * individual, 2 * individual + 1)
-        if call.dosage == 2:
+        haps = iid_to_index[call.iid]
+        if isinstance(haps, int):  # Legacy diploid benchmark callers supply an individual index.
+            haps = (2 * haps, 2 * haps + 1)
+        if call.dosage > len(haps):
+            raise ValueError(f"IID {call.iid!r} has dosage {call.dosage} exceeding ploidy {len(haps)}")
+        if call.dosage == len(haps):
             fixed.extend(haps)
         else:
             choices.append(haps)
@@ -479,7 +491,7 @@ def _update_threshold_counts(group: h5py.Group, variants: Sequence[RareVariant],
 def _augment_block_batch_only(
     group: h5py.Group,
     variants: Sequence[RareVariant],
-    iids: Sequence[str],
+    iid_to_index: dict[str, tuple[int, ...]],
 ) -> AugmentationStats:
     """Augment one block with batch-only reuse and bounded metadata memory."""
     stats = AugmentationStats(variants_added=len(variants))
@@ -488,14 +500,6 @@ def _augment_block_batch_only(
     n_nodes = int(group.attrs["n"])
     n_samples = int(group.attrs["n_samples"])
     n_individual_nodes = int(group.attrs.get("n_individuals", 0))
-    if n_samples != 2 * len(iids):
-        raise ValueError(
-            f"block {group.name} has {n_samples} haplotypes for {len(iids)} IIDs; "
-            "this utility currently requires two haplotypes per IID"
-        )
-    iid_to_index = {iid: index for index, iid in enumerate(iids)}
-    if len(iid_to_index) != len(iids):
-        raise ValueError("LinearARG contains duplicate IIDs")
     missing = [name for name in META_COLUMNS if name not in group]
     if missing:
         raise ValueError(f"block {group.name} is missing metadata datasets: {missing}")
@@ -616,28 +620,25 @@ def _augment_block_batch_only(
 def _augment_block(
     group: h5py.Group,
     variants: Sequence[RareVariant],
-    iids: Sequence[str],
+    iids: Sequence[str] | dict[str, tuple[int, ...]],
     *,
     reuse_policy: ReusePolicy = "existing_then_batch",
 ) -> AugmentationStats:
     """Augment one LinearARG HDF5 block in place."""
+    iid_to_index = iids if isinstance(iids, dict) else _haplotype_rows(iids, int(group.attrs["n_samples"]))
+    n_individuals = int(group.attrs.get("n_individuals", 0))
+    if n_individuals and n_individuals != len(iid_to_index):
+        raise ValueError(
+            f"block {group.name} has {n_individuals} individual nodes but {len(iid_to_index)} distinct IIDs"
+        )
     if reuse_policy == "batch_only":
-        return _augment_block_batch_only(group, variants, iids)
+        return _augment_block_batch_only(group, variants, iid_to_index)
     stats = AugmentationStats(variants_added=len(variants))
     if not variants:
         return stats
     n_nodes = int(group.attrs["n"])
     n_samples = int(group.attrs["n_samples"])
     n_individual_nodes = int(group.attrs.get("n_individuals", 0))
-    if n_samples != 2 * len(iids):
-        raise ValueError(
-            f"block {group.name} has {n_samples} haplotypes for {len(iids)} IIDs; "
-            "this utility currently requires two haplotypes per IID"
-        )
-    iid_to_index = {iid: index for index, iid in enumerate(iids)}
-    if len(iid_to_index) != len(iids):
-        raise ValueError("LinearARG contains duplicate diploid IIDs")
-
     old_variant_indices = np.asarray(group["variant_indices"][:], dtype=np.int64)
     old_flip = np.asarray(group["flip"][:], dtype=bool)
     metadata = _metadata(group)
@@ -731,9 +732,7 @@ def _augment_block(
 
     record_build_started = time.perf_counter()
     additions = []
-    output_chrom = (
-        _decode(metadata["CHROM"][0]) if metadata["CHROM"] else _decode(group.attrs.get("chrom", ""))
-    )
+    output_chrom = _decode(metadata["CHROM"][0]) if metadata["CHROM"] else _decode(group.attrs.get("chrom", ""))
     for ordinal, (variant, signature, source, new_node_slot) in enumerate(chosen):
         if source == "sample":
             sample_node = old_samples[signature[0]]
@@ -852,7 +851,8 @@ def _augment_file(
             sample_counts = {int(h5[name].attrs["n_samples"]) for name in _block_names(h5)}
             if len(sample_counts) != 1:
                 raise ValueError(f"LinearARG blocks have inconsistent haplotype sample counts: {sorted(sample_counts)}")
-            iids = _diploid_iids(raw_iids, sample_counts.pop())
+            iids = _haplotype_rows(raw_iids, sample_counts.pop())
+            del raw_iids
             total.iid_normalization_seconds = time.perf_counter() - iid_normalization_started
             block_assignment_started = time.perf_counter()
             assignments = _assign_variants_to_blocks(h5, variants)
@@ -929,10 +929,11 @@ def augment_rare_variants_file(
     !!! info
 
         Heterozygous calls are pseudo-phased to minimize incremental graph
-        storage. Diploid dosage is preserved, but the selected phase is not a
-        biological inference. Input blocks must contain uniformly diploid data,
-        represented either by one IID per individual or two adjacent haplotype
-        rows per IID. `existing_then_batch` preserves the production behavior;
+        storage. The selected phase is not a biological inference. All blocks
+        must share the same haplotype axis. Root `iids` records one row per
+        haploid IID and two adjacent rows per diploid IID. Individuals with
+        zero copies have no rows and cannot be carriers. Legacy uniformly
+        diploid files may store one IID per individual. `existing_then_batch` preserves the production behavior;
         `batch_only` skips existing-graph traversal while retaining within-run
         reuse; `none` creates an independent node per doubleton.
 

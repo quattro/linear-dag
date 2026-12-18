@@ -578,9 +578,7 @@ class LinearARG(LinearOperator):
         sample_nonunique_indices = self.nonunique_indices[self.sample_indices]
         return v[:, sample_nonunique_indices].T + np.sum(other[self.flip], axis=0)
 
-    def _rmatmat(
-        self, other: npt.ArrayLike, stop_before_individual_nodes: bool = False
-    ) -> npt.NDArray[np.number]:
+    def _rmatmat(self, other: npt.ArrayLike, stop_before_individual_nodes: bool = False) -> npt.NDArray[np.number]:
         if other.ndim == 1:
             other = other.reshape(1, -1)
         if other.shape[0] != self.shape[0]:
@@ -619,7 +617,8 @@ class LinearARG(LinearOperator):
             raise ValueError("Diploid dosage products require an even number of haplotype sample rows.")
         if other.shape[0] != self.shape[0] // 2:
             raise ValueError(
-                f"Incorrect dimensions for diploid matrix multiplication. Inputs had size {other.shape} and {self.shape}."
+                "Incorrect dimensions for diploid matrix multiplication. "
+                f"Inputs had size {other.shape} and {self.shape}."
             )
 
         self.calculate_nonunique_indices()
@@ -731,11 +730,10 @@ class LinearARG(LinearOperator):
         !!! info
 
             Heterozygous calls are pseudo-phased to minimize incremental graph
-            storage. Diploid dosage is preserved, but the selected phase is not
-            a biological inference. Input blocks must contain uniformly
-            diploid data, represented either by one IID per individual or two
-            adjacent haplotype rows per IID. The default reuse policy preserves
-            the existing graph-search behavior.
+            storage. Per-IID dosage is preserved. Haploid and diploid IIDs
+            occupy one or two adjacent rows respectively. Legacy uniformly
+            diploid data can also use one IID per individual. The default reuse
+            policy preserves the existing graph-search behavior.
 
         **Arguments:**
 
