@@ -230,7 +230,7 @@ def test_augmentation_rejects_nonpaired_haplotype_iids(tmp_path):
         handle["iids"][1] = "different"
     carrier_table.write_text("CHROM\tPOS\tID\tREF\tALT\tIID\tDOSAGE\n1\t150\tnew\tG\tA\tiid2\t1\n")
 
-    with pytest.raises(ValueError, match="must repeat in adjacent pairs"):
+    with pytest.raises(ValueError, match="individual nodes"):
         augment_rare_variants_file(input_h5, carrier_table, output_h5)
 
 
@@ -252,6 +252,7 @@ def test_augmentation_updates_threshold_counts(tmp_path):
             handle["1:1-1000"].attrs["threshold_n_variants"],
             np.array([0, 2]),
         )
+
 
 def test_doubleton_reuse_policies_separate_existing_and_within_run_reuse(tmp_path):
     input_h5 = tmp_path / "input.h5"
@@ -365,9 +366,10 @@ def test_augmentation_rejects_unpaired_haplotype_iids(tmp_path):
         handle["iids"][:] = np.asarray(["iid1", "iid2", "iid1", "iid2"], dtype="S")
     carrier_table.write_text("CHROM\tPOS\tID\tREF\tALT\tIID\tDOSAGE\n1\t150\trs1\tG\tA\tiid2\t1\n")
 
-    with pytest.raises(ValueError, match="must repeat in adjacent pairs"):
+    with pytest.raises(ValueError, match="adjacent pair"):
         augment_rare_variants_file(input_h5, carrier_table, output_h5)
     assert not output_h5.exists()
+
 
 def test_lineararg_static_augmentation_entry_point(tmp_path):
     input_h5 = tmp_path / "input.h5"
@@ -436,3 +438,59 @@ def test_repack_hdf5_file_reclaims_deleted_dataset_space(tmp_path):
         assert source["block/keep"].chunks == repacked["block/keep"].chunks
         assert source["block/keep"].compression == repacked["block/keep"].compression
         assert source["block/keep"].shuffle == repacked["block/keep"].shuffle
+
+
+def _write_ploidy_block(path, chrom, iids):
+    n = len(iids)
+    graph = LinearARG(
+        csc_matrix(([1], ([n], [0])), shape=(n + 1, n + 1), dtype=np.int32),
+        np.array([0], dtype=np.int32),
+        np.array([False]),
+        np.int32(n),
+        variants=pl.DataFrame({"CHROM": [chrom], "POS": [100], "ID": ["old"], "REF": ["A"], "ALT": ["G"]}).lazy(),
+        iids=pl.Series(iids),
+    )
+    graph.write(path, block_info={"chrom": chrom, "start": 1, "end": 1000})
+
+
+@pytest.mark.parametrize("policy", ["existing_then_batch", "batch_only", "none"])
+@pytest.mark.parametrize(
+    "chrom,iids,dosage,expected",
+    [
+        ("X", ["a", "b", "b"], 2, [0, 1, 1]),
+        ("Y", ["a", "b", "c"], 1, [0, 1, 0]),
+        ("1", ["a", "a", "b", "c", "c", "d"], 1, [0, 0, 1, 0, 0, 0]),
+    ],
+)
+def test_augmentation_uses_persisted_haplotype_iids(tmp_path, policy, chrom, iids, dosage, expected):
+    source = tmp_path / "source.h5"
+    result = tmp_path / "result.h5"
+    calls = tmp_path / "calls.tsv"
+    _write_ploidy_block(source, chrom, iids)
+    calls.write_text(
+        "CHROM\tPOS\tID\tREF\tALT\tIID\tDOSAGE\n"
+        f"{chrom}\t150\tnew\tG\tA\tb\t{dosage}\n"
+        f"{chrom}\t160\tpair\tC\tG\ta\t1\n"
+        f"{chrom}\t160\tpair\tC\tG\tb\t1\n"
+    )
+
+    augment_rare_variants_file(source, calls, result, reuse_policy=policy)
+
+    restored = LinearARG.read(result, block=f"{chrom}:1-1000")
+    assert restored.iids.to_list() == iids
+    dense = restored @ np.eye(3)
+    np.testing.assert_array_equal(dense[:, 1], expected)
+    np.testing.assert_array_equal(dense[:, 2], np.eye(len(iids))[0] + np.eye(len(iids))[iids.index("b")])
+
+
+@pytest.mark.parametrize("iid,dosage,error", [("a", 2, "ploidy"), ("absent", 1, "absent from LinearARG")])
+def test_augmentation_rejects_impossible_y_calls(tmp_path, iid, dosage, error):
+    source = tmp_path / "source.h5"
+    result = tmp_path / "result.h5"
+    calls = tmp_path / "calls.tsv"
+    _write_ploidy_block(source, "Y", ["a", "b"])
+    calls.write_text(f"CHROM\tPOS\tID\tREF\tALT\tIID\tDOSAGE\nY\t150\tnew\tG\tA\t{iid}\t{dosage}\n")
+
+    with pytest.raises(ValueError, match=error):
+        augment_rare_variants_file(source, calls, result)
+    assert not result.exists()
