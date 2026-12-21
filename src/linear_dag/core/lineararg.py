@@ -21,11 +21,15 @@ from linear_dag.core.operators import get_pairing_matrix
 from linear_dag.core.solve import get_carriers, get_nonunique_indices_csc
 from linear_dag.genotype import read_vcf
 
+from ._hdf5_strings import PACKED_STRING_ENCODING, read_strings, write_strings
 from .digraph import DiGraph
 from .linear_arg_inference import linear_arg_from_genotypes
 from .one_sparse import OneSparseMatrix
 from .one_summed_cy import linearize_brick_graph
 from .solve import (
+    _compact_paths,
+    _contract_paths,
+    _path_nodes,
     add_at,
     spsolve_backward_triangular,
     spsolve_backward_triangular_matmat,
@@ -261,6 +265,7 @@ class LinearARG(LinearOperator):
             None,
             variant_info.lazy(),
             iids=pl.Series(iids).cast(pl.String),
+            sex=sex,
         )
         linarg.calculate_nonunique_indices()
         t1 = time.time()
@@ -557,53 +562,135 @@ class LinearARG(LinearOperator):
             carriers = get_pairing_matrix(self.shape[0]) @ carriers
         return carriers
 
-    def remove_samples(self, iids_to_remove: npt.NDArray[np.int_]):
-        """Return a copy with selected sample IDs removed.
+    def subset(
+        self,
+        *,
+        variant_mask: Optional[npt.NDArray[np.bool_]] = None,
+        individual_mask: Optional[npt.NDArray[np.bool_]] = None,
+        remove_monomorphic: bool = False,
+    ) -> "LinearARG":
+        """Build a smaller graph for selected variants and individuals without inference.
+
+        Pruning bypasses internal nodes with a single child when the resulting
+        edge weights fit int32. Masks preserve the order of the current operator.
+        Each individual contributes two consecutive haplotypes unless `sex`
+        specifies one haplotype for entries coded 1. Both haplotypes of a pair
+        are kept or discarded together. Omitted masks keep the entire axis.
 
         !!! info
 
-            This method rebuilds the graph by dropping sample nodes and, when
-            present, their corresponding individual nodes. Variant indexing is
-            preserved.
+            The result includes the metadata loaded on the source. Use
+            `load_metadata=True` when reading a graph to retain variant annotations.
+            For mixed ploidy, restore the per-individual `sex` array after
+            reading, since the HDF5 format does not store this array.
+
+        !!! Example
+
+            ```python
+            small = graph.subset(individual_mask=keep_people, variant_mask=keep_sites,
+                                 remove_monomorphic=True)
+            ```
 
         **Arguments:**
 
-        - `iids_to_remove`: iterable of sample IDs to remove.
+        - `variant_mask`: Boolean keep-mask over variant columns.
+        - `individual_mask`: Boolean keep-mask over individuals in haplotype order.
+        - `remove_monomorphic`: Drop sites with either allele fixed in retained rows.
+
+        **Returns:**
+
+        - An independent [`linear_dag.core.lineararg.LinearARG`][].
+
+        **Raises:**
+
+        - `ValueError`: A mask or the individual layout is inconsistent with the graph.
+        """
+        sites = _keep_mask(variant_mask, self.shape[1], "variant_mask")
+        if individual_mask is None:
+            rows = np.ones(self.n_samples, dtype=bool)
+            people = None
+        else:
+            sizes = self._haplotype_counts()
+            people = _keep_mask(individual_mask, len(sizes), "individual_mask")
+            rows = np.repeat(people, sizes)
+        return self._subset(rows, people, sites, remove_monomorphic)
+
+    def _haplotype_counts(self):
+        sizes = np.full(self.n_samples // 2, 2) if self.sex is None else np.where(self.sex == 1, 1, 2)
+        if sizes.sum() != self.n_samples or (self.n_individuals is not None and len(sizes) != self.n_individuals):
+            raise ValueError("Inconsistent haplotype counts for individual_mask")
+        # Repeated row IDs identify individuals in phased VCFs. Reject
+        # interleaved pairs, e.g. after arbitrary row selection from a VCF.
+        if self.iids is not None and len(self.iids) == self.n_samples and self.iids.n_unique() < self.n_samples:
+            ids = self.iids.to_numpy()
+            ends = np.cumsum(sizes)
+            if not np.array_equal(ids[ends - sizes], ids[ends - 1]):
+                raise ValueError("Haplotype IDs disagree within an individual")
+        return sizes
+
+    def _subset(self, rows, people, sites, remove_monomorphic):
+        if remove_monomorphic:
+            counts = self._rmatvec(rows.astype(np.float64))
+            sites = sites & (counts > 0) & (counts < rows.sum())
+
+        samples = self.sample_indices[rows]
+        individuals = np.empty(0, dtype=np.int32)
+        if self.n_individuals is not None:
+            individuals = self.individual_indices
+            if people is not None:
+                individuals = individuals[people]
+        variants = self.variant_indices[sites]
+        adjacency, variants = _subset_graph(self.A, variants, samples, individuals)
+
+        iids = self.iids
+        if iids is not None and len(iids):
+            if len(iids) == self.n_samples:
+                iids = iids.filter(rows)
+            elif people is not None and len(iids) == len(people):
+                iids = iids.filter(people)
+            elif people is not None:
+                raise ValueError("IDs must align to haplotypes or individuals")
+            else:
+                iids = iids.clone()
+
+        return LinearARG(
+            adjacency,
+            variants,
+            self.flip[sites],
+            len(samples),
+            n_individuals=None if self.n_individuals is None else len(individuals),
+            variants=None if self.variants is None else self.variants.filter(pl.Series(sites)),
+            iids=iids,
+            sex=None if self.sex is None else (self.sex.copy() if people is None else self.sex[people]),
+        )
+
+    def remove_samples(self, iids_to_remove, *, remove_monomorphic: bool = False):
+        """Return a physically pruned copy with selected sample IDs removed.
+
+        **Arguments:**
+
+        - `iids_to_remove`: Iterable of sample IDs to remove.
+        - `remove_monomorphic`: Drop sites fixed for either allele after removal.
 
         **Returns:**
 
         - New [`linear_dag.LinearARG`][] with updated adjacency and metadata.
         """
-        sample_mask = np.isin(self.iids, iids_to_remove)
-        sample_indices_to_remove = np.where(sample_mask)[0]
-        iids_to_keep = np.array(self.iids)[~sample_mask]
-
-        individual_mask = np.isin(list(dict.fromkeys(self.iids)), iids_to_remove)  # deduplicate but keep order
-        individual_indices_to_remove = np.where(individual_mask)[0]
-
-        if self.n_individuals is not None:
-            nodes_to_remove = np.concatenate(
-                [self.sample_indices[sample_indices_to_remove], self.individual_indices[individual_indices_to_remove]]
-            )
+        if self.iids is None or not len(self.iids):
+            raise ValueError("Sample removal by ID requires IDs")
+        if not np.isscalar(iids_to_remove):
+            iids_to_remove = list(iids_to_remove)
+        keep = ~np.isin(self.iids, iids_to_remove)
+        if len(keep) != self.n_samples:
+            return self.subset(individual_mask=keep, remove_monomorphic=remove_monomorphic)
+        if self.n_individuals is not None or self.sex is not None:
+            sizes = self._haplotype_counts()
+            people = keep[np.cumsum(sizes) - 1]
+            if not np.array_equal(keep, np.repeat(people, sizes)):
+                raise ValueError("Cannot split an individual across retained and removed rows")
         else:
-            nodes_to_remove = self.sample_indices[sample_indices_to_remove]
-
-        A = self.A.tocsc(copy=False)
-        nodes_to_keep = np.setdiff1d(np.arange(A.shape[0]), nodes_to_remove)
-        A = A.tocsr()
-        A = A[nodes_to_keep, :].tocsc()  # efficient row slice, then convert back to CSC
-        A = A[:, nodes_to_keep]
-
-        linarg_samples_removed = LinearARG(A, self.variant_indices, self.flip, len(iids_to_keep))
-        linarg_samples_removed.iids = pl.Series(iids_to_keep).cast(self.iids.dtype)
-
-        if self.n_individuals is not None:
-            linarg_samples_removed.n_individuals = self.n_individuals - len(iids_to_remove)
-        if self.variants is not None:
-            linarg_samples_removed.variants = self.variants
-        if self.sex is not None:
-            linarg_samples_removed.sex = self.sex[~individual_mask]
-        return linarg_samples_removed
+            people = None
+        return self._subset(keep, people, np.ones(self.shape[1], dtype=bool), remove_monomorphic)
 
     def __str__(self):
         return f"A: shape {self.A.shape}, nonzeros {self.A.nnz}"
@@ -629,6 +716,9 @@ class LinearARG(LinearOperator):
             raise ValueError(
                 f"Incorrect dimensions for matrix multiplication. Inputs had size {self.shape} and {other.shape}."
             )
+
+        if 0 in self.shape:
+            return np.zeros((self.shape[0], other.shape[1]), dtype=other.dtype)
 
         self.calculate_nonunique_indices()
         v = np.zeros((other.shape[1], self.num_nonunique_indices), dtype=other.dtype, order="F")
@@ -658,6 +748,9 @@ class LinearARG(LinearOperator):
             raise ValueError(
                 f"Incorrect dimensions for matrix multiplication. Inputs had size {other.shape} and {self.shape}."
             )
+
+        if 0 in self.shape:
+            return np.zeros((self.shape[1], other.shape[1]), dtype=other.dtype)
 
         self.calculate_nonunique_indices()
         v = np.zeros((other.shape[1], self.num_nonunique_indices), dtype=other.dtype, order="F")
@@ -699,8 +792,12 @@ class LinearARG(LinearOperator):
             raise ValueError("Diploid dosage products require an even number of haplotype sample rows.")
         if other.shape[0] != self.shape[0] // 2:
             raise ValueError(
-                f"Incorrect dimensions for diploid matrix multiplication. Inputs had size {other.shape} and {self.shape}."
+                "Incorrect dimensions for diploid matrix multiplication. "
+                f"Inputs had size {other.shape} and {self.shape}."
             )
+
+        if 0 in self.shape:
+            return np.zeros((self.shape[1], other.shape[1]), dtype=other.dtype)
 
         self.calculate_nonunique_indices()
         v = np.zeros((other.shape[1], self.num_nonunique_indices), dtype=other.dtype, order="F")
@@ -825,6 +922,10 @@ class LinearARG(LinearOperator):
             group inside an existing or new HDF5 container. Otherwise the file
             is written as a root-level single-block object.
 
+            String fields use compressed UTF-8 bytes and offsets. This reader
+            also supports legacy string datasets; older readers need upgrading
+            to read newly written files.
+
         **Arguments:**
 
         - `h5_fname`: Base path/prefix used for output files.
@@ -896,11 +997,8 @@ class LinearARG(LinearOperator):
                     "nonunique_indices", data=self.nonunique_indices, compression=compression_option, shuffle=True
                 )
             if self.iids is not None and "iids" not in f.keys():
-                str_iids = np.array(self.iids, dtype=object)
-                f.create_dataset(
-                    "iids",
-                    data=str_iids,
-                    dtype=h5py.string_dtype(encoding="utf-8"),
+                write_strings(
+                    f, "iids", self.iids,
                     compression=compression_option,
                     shuffle=True,
                 )
@@ -917,10 +1015,8 @@ class LinearARG(LinearOperator):
                             shuffle=True,
                         )
                     else:
-                        destination.create_dataset(
-                            field,
-                            data=np.array(variant_info[field].fill_null("."), dtype=object),
-                            dtype=h5py.string_dtype(encoding="utf-8"),
+                        write_strings(
+                            destination, field, variant_info[field].fill_null("."),
                             compression=compression_option,
                             shuffle=True,
                         )
@@ -1042,8 +1138,7 @@ class LinearARG(LinearOperator):
                     compression=get_blosc_filter(self.nonunique_indices),
                 )
             if self.iids is not None and "iids" not in f.keys():
-                str_iids = np.array(self.iids, dtype="S")
-                f.create_dataset("iids", data=str_iids, compression=get_blosc_filter(str_iids))
+                write_strings(f, "iids", self.iids, compression=get_blosc_filter(np.empty(0, dtype=np.uint8)))
             if self.n_individuals is not None:
                 destination.attrs["n_individuals"] = self.n_individuals
             if self.variants is not None:
@@ -1057,12 +1152,9 @@ class LinearARG(LinearOperator):
                             compression=get_blosc_filter(pos_data),
                         )
                     else:
-                        str_data = np.array(variant_info[field].fill_null("."), dtype=object)
-                        destination.create_dataset(
-                            field,
-                            data=str_data,
-                            dtype=h5py.string_dtype(encoding="utf-8"),
-                            compression=get_blosc_filter(str_data),
+                        write_strings(
+                            destination, field, variant_info[field].fill_null("."),
+                            compression=get_blosc_filter(np.empty(0, dtype=np.uint8)),
                         )
 
             if save_threshold:
@@ -1100,17 +1192,17 @@ class LinearARG(LinearOperator):
         fname = h5_fname if str(h5_fname).endswith(".h5") else str(h5_fname) + ".h5"
         with h5py.File(fname, "r") as file:
             f = file[block] if block else file
-            v_dict = {field: f[field][:].astype(str) for field in ["CHROM", "POS", "ID", "REF", "ALT"]}
-            v_info = pl.LazyFrame(
-                v_dict,
-                schema=[
-                    ("CHROM", pl.String),
-                    ("POS", pl.Int32),
-                    ("ID", pl.String),
-                    ("REF", pl.String),
-                    ("ALT", pl.String),
-                ],
-            )
+            # Decode into variable-length strings directly. A single long
+            # allele can otherwise pad every row in a NumPy Unicode array.
+            fields = {}
+            for field in ("CHROM", "POS", "ID", "REF", "ALT"):
+                values = pl.Series(f[field][:]) if field == "POS" else pl.Series(
+                    [v.decode("utf-8") for v in read_strings(f[field])], dtype=pl.String
+                )
+                if values.dtype == pl.Binary:
+                    values = values.cast(pl.String)
+                fields[field] = values.cast(pl.Int32 if field == "POS" else pl.String)
+            v_info = pl.LazyFrame(fields)
         return v_info
 
     @staticmethod
@@ -1162,7 +1254,7 @@ class LinearARG(LinearOperator):
 
         fname = h5_fname if str(h5_fname).endswith(".h5") else str(h5_fname) + ".h5"
         with h5py.File(fname, "r") as file:
-            iids = pl.Series(file["iids"][:].astype(str))
+            iids = pl.Series("iids", [v.decode("utf-8") for v in read_strings(file["iids"])], dtype=pl.String)
             f = file[block] if block else file
             shape = (f.attrs["n"], f.attrs["n"])
             if not compress_edge_weights:
@@ -1236,8 +1328,7 @@ class LinearARG(LinearOperator):
         af = self.allele_frequencies
         maf = np.minimum(af, 1 - af)
         mask = maf > maf_threshold
-        self.variant_indices = self.variant_indices[mask]
-        self.flip = self.flip[mask]
+        self.filter_variants_by_mask(mask)
 
     def filter_variants_by_mask(self, mask: npt.NDArray[np.bool_]) -> None:
         """Filter variants in place using an explicit keep-mask.
@@ -1263,6 +1354,11 @@ class LinearARG(LinearOperator):
             raise ValueError(f"Mask length ({len(mask)}) must match number of variants ({len(self.variant_indices)})")
         self.variant_indices = self.variant_indices[mask]
         self.flip = self.flip[mask]
+        if self.variants is not None:
+            self.variants = self.variants.filter(pl.Series(mask))
+        for name in ("allele_counts", "allele_frequencies"):
+            if name in self.__dict__:
+                self.__dict__[name] = self.__dict__[name][mask]
 
     def filter_variants_by_bed(
         self,
@@ -1325,6 +1421,7 @@ class LinearARG(LinearOperator):
                 individual_indices=individual_indices,
             )
             self.nonunique_indices = np.asarray(self.nonunique_indices)
+            self.__dict__.pop("num_nonunique_indices", None)
 
     @cached_property
     def num_nonunique_indices(self) -> Optional[int]:
@@ -1336,7 +1433,7 @@ class LinearARG(LinearOperator):
         """
         if self.nonunique_indices is None:
             return None
-        return np.max(self.nonunique_indices) + 1
+        return np.max(self.nonunique_indices, initial=-1) + 1
 
     def add_individual_nodes(self, sex: npt.NDArray[np.uint] = None) -> "LinearARG":
         """Return a copy with explicit individual nodes appended to the graph.
@@ -1355,6 +1452,8 @@ class LinearARG(LinearOperator):
 
         - New [`linear_dag.core.lineararg.LinearARG`][] instance that includes individual nodes.
         """
+        if sex is None:
+            sex = self.sex
         A, individual_indices = add_individuals_to_graph(self.A.tocsc(copy=False), self.sample_indices, sex=sex)
         individuals_graph = DiGraph.from_csr(A)  # edges are defined the other way around
         A = csc_matrix(linearize_brick_graph(individuals_graph))
@@ -1367,11 +1466,73 @@ class LinearARG(LinearOperator):
             self.variants,
             iids=self.iids,
             nonunique_indices=None,
-            sex=self.sex if sex is None else sex.copy(),
+            sex=None if sex is None else sex.copy(),
         )
         linarg.calculate_nonunique_indices()
 
         return linarg
+
+
+def _keep_mask(mask, length, name):
+    if mask is None:
+        return np.ones(length, dtype=bool)
+    mask = np.asarray(mask)
+    if mask.dtype != np.bool_ or mask.shape != (length,):
+        raise ValueError(f"{name} must be a one-dimensional boolean mask of length {length}")
+    return mask
+
+
+def _subset_graph(adjacency, variants, samples, individuals):
+    # A signed sum of retained inputs can vanish even when their individual
+    # contributions differ, so propagate support only. Share the original
+    # topology read-only until the surviving edges have been copied.
+    if isinstance(adjacency, OneSparseMatrix):
+        has_zeros = np.any(adjacency.nonunit_values == 0)
+    else:
+        has_zeros = np.any(adjacency.data == 0)
+    if has_zeros:
+        adjacency = adjacency.tocsc(copy=True)
+        adjacency.eliminate_zeros()
+    endpoints = np.concatenate((samples[::-1], individuals))
+    original_variants = variants
+    a, variants, outputs = _prune_graph(adjacency, original_variants, endpoints)
+
+    protected = np.zeros(a.shape[0], dtype=np.uint8)
+    protected[variants] = protected[outputs] = 1
+    try:
+        changed = _contract_paths(a.indptr, a.indices, a.data, protected)
+    except OverflowError:
+        # Rebuild the exact pruned graph only on overflow.
+        return _prune_graph(adjacency, original_variants, endpoints)[:2]
+    if not changed:
+        return a, variants
+    a.eliminate_zeros()
+    a.has_sorted_indices = False
+    a.sort_indices()
+    # Bypassed nodes have no remaining inputs. Cancellation can also
+    # disconnect other nodes, so repeat reachability after merging edges.
+    compact, variants, _ = _prune_graph(a, variants, outputs)
+    return compact, variants
+
+
+def _prune_graph(a, variants, outputs):
+    sources = np.zeros(a.shape[0], dtype=np.uint8)
+    sinks = np.zeros_like(sources)
+    sources[variants] = 1
+    sinks[outputs] = 1
+    protected = sources | sinks
+    _path_nodes(a.indptr, a.indices, sources, sinks)
+    on_path = sources & sinks
+    # Keep isolated endpoints (including fixed sites) and restore the required
+    # tail layout even if a discarded haplotype also holds a retained variant.
+    keep = on_path | protected
+    keep[outputs] = 0
+    order = np.concatenate((np.flatnonzero(keep).astype(np.int32), outputs))
+    remap = np.empty(a.shape[0], dtype=np.int32)
+    remap[order] = np.arange(len(order), dtype=np.int32)
+    a = _compact_paths(a.indptr, a.indices, a.data, on_path, order, remap)
+    variants = remap[variants]
+    return a, variants, remap[outputs]
 
 
 def list_blocks(h5_fname: Union[str, PathLike]) -> pl.DataFrame:
@@ -1416,7 +1577,11 @@ def list_blocks(h5_fname: Union[str, PathLike]) -> pl.DataFrame:
         return (*chrom_key, start_key)
 
     with h5py.File(h5_fname, "r") as f:
-        block_names = [b for b in list(f.keys()) if isinstance(f[b], h5py.Group) and b != "iids"]
+        block_names = [
+            name for name, group in f.items()
+            if isinstance(group, h5py.Group) and name != "iids"
+            and group.attrs.get("string_encoding") != PACKED_STRING_ENCODING
+        ]
         block_names = sorted(block_names, key=parse_block_name)
 
         if not block_names:
@@ -1452,8 +1617,7 @@ def list_iids(h5_fname: Union[str, PathLike]) -> pl.Series:
     with h5py.File(h5_fname, "r") as h5f:
         if "iids" not in h5f.keys():
             raise ValueError("iids not found in HDF5 file")
-        iids_data = h5f["iids"][:]
-        iids = pl.Series("iids", iids_data.astype(str))
+        iids = pl.Series("iids", [v.decode("utf-8") for v in read_strings(h5f["iids"])], dtype=pl.String)
     return iids
 
 
@@ -1528,7 +1692,7 @@ def compute_variant_filter_mask(
         maf = np.minimum(af, 1 - af)
 
         if bed_regions is not None:
-            chrom = g["CHROM"][:].astype(str)
+            chrom = np.array([v.decode("utf-8") for v in read_strings(g["CHROM"])], dtype=str)
             pos = g["POS"][:]
             in_bed = variants_in_bed_regions(chrom, pos, bed_regions)
 
@@ -1609,17 +1773,17 @@ def load_variant_info(
                 maf = np.minimum(af, 1 - af)
                 mask = maf > maf_threshold
             else:
-                mask = np.ones(g["allele_counts"].shape[0], dtype=bool)
+                mask = np.ones(g.attrs["n_variants"], dtype=bool)
 
             # Only process if any variants pass the filter
             if np.any(mask):
                 if columns in ("all", "no_id"):
-                    chrom_list.extend(g["CHROM"][:][mask])
+                    chrom_list.extend(read_strings(g["CHROM"])[mask])
                     pos_list.extend(g["POS"][:][mask])
-                    ref_list.extend(g["REF"][:][mask])
-                    alt_list.extend(g["ALT"][:][mask])
+                    ref_list.extend(read_strings(g["REF"])[mask])
+                    alt_list.extend(read_strings(g["ALT"])[mask])
                 if columns in ("all", "id_only"):
-                    id_list.extend(g["ID"][:][mask])
+                    id_list.extend(read_strings(g["ID"])[mask])
 
     # Build LazyFrame from collected data
     data_dict = {}

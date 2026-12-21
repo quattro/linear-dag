@@ -12,6 +12,7 @@ import numpy as np
 import polars as pl
 import scipy.sparse as sp
 
+from .core._hdf5_strings import read_strings, write_strings
 from .core.brick_graph import BrickGraph, merge_brick_graphs, read_graph_from_disk
 from .core.lineararg import LinearARG, make_triangular, remove_degree_zero_nodes
 from .core.one_summed_cy import linearize_brick_graph
@@ -610,7 +611,7 @@ def final_merge(
             with h5py.File(src_path, "r") as src:
                 # handle iids specially
                 if not iids_saved and "iids" in src:
-                    merged.create_dataset("iids", data=src["iids"][:], compression="gzip", shuffle=True)
+                    write_strings(merged, "iids", read_strings(src["iids"]), compression="gzip", shuffle=True)
                     iids_saved = True
 
                 # Copy everything except 'iids' using the recursive function
@@ -1003,7 +1004,7 @@ def merge(
         with h5py.File(f"{mount_point}{out}/genotype_matrices/{p_id}.h5", "r") as f:
             flip_partition = list(f["flip"][:])
             if iids is None:
-                iids = [iid.decode("utf-8") for iid in list(f["iids"][:])]
+                iids = [iid.decode("utf-8") for iid in read_strings(f["iids"])]
             if "sex" in f and sex is None:
                 sex = f["sex"][:]
         flip += flip_partition
