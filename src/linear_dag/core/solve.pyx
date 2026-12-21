@@ -11,6 +11,110 @@ from .data_structures cimport Stack, InfiniteStack, IntegerSet
 cimport scipy.linalg.cython_blas as blas
 from typing import Optional, Set
 
+
+def _path_nodes(int[:] indptr, int[:] indices, np.uint8_t[:] sources, np.uint8_t[:] sinks):
+    # Boolean triangular solves in opposite directions. A[child, parent] is
+    # nonzero for each edge, irrespective of sign or magnitude.
+    cdef int n = len(indptr) - 1
+    cdef int u, j
+    if len(sources) != n or len(sinks) != n:
+        raise ValueError("Endpoint masks must match the adjacency")
+    with nogil:
+        for u in range(n):
+            if sources[u]:
+                for j in range(indptr[u], indptr[u + 1]):
+                    sources[indices[j]] = 1
+        for u in range(n - 1, -1, -1):
+            for j in range(indptr[u], indptr[u + 1]):
+                if sinks[indices[j]]:
+                    sinks[u] = 1
+                    break
+
+
+def _compact_paths(int[:] indptr, int[:] indices, int[:] data, np.uint8_t[:] on_path,
+                   int[:] order, int[:] remap):
+    # Count then copy surviving edges directly in final column order. No
+    # intermediate column slice, row slice or edge-sized Boolean mask.
+    cdef int n = len(order)
+    cdef int[:] ptr = np.zeros(n + 1, dtype=np.int32)
+    cdef int i, u, j, v, dst = 0
+    with nogil:
+        for i in range(n):
+            u = order[i]
+            if on_path[u]:
+                for j in range(indptr[u], indptr[u + 1]):
+                    dst += on_path[indices[j]]
+            ptr[i + 1] = dst
+    cdef int[:] rows = np.empty(dst, dtype=np.int32)
+    cdef int[:] values = np.empty(dst, dtype=np.int32)
+    dst = 0
+    with nogil:
+        for i in range(n):
+            u = order[i]
+            if on_path[u]:
+                for j in range(indptr[u], indptr[u + 1]):
+                    v = indices[j]
+                    if on_path[v]:
+                        rows[dst] = remap[v]
+                        values[dst] = data[j]
+                        dst += 1
+    return csc_matrix((np.asarray(values), np.asarray(rows), np.asarray(ptr)), shape=(n, n))
+
+
+def _contract_paths(int[:] indptr, int[:] indices, int[:] data, np.uint8_t[:] protected):
+    # Rewrite each CSC column in place, children first. A bypassed child's
+    # first edge already points to its final destination. Each original edge
+    # contributes to at most one output edge, so the column always fits.
+    cdef int n = len(indptr) - 1
+    cdef np.uint8_t[:] bypass = np.zeros(n, dtype=np.uint8)
+    cdef int[:] slot = np.full(n, -1, dtype=np.int32)
+    cdef int u, v, j, start, end, dst, k
+    cdef long long weight
+    if len(protected) != n:
+        raise ValueError("Endpoint mask must match the adjacency")
+    for u in range(n - 1, -1, -1):
+        start, end = indptr[u], indptr[u + 1]
+        for j in range(start, end):
+            if bypass[indices[j]]:
+                break
+        else:
+            bypass[u] = not protected[u] and end - start == 1
+            continue
+
+        # A slot is valid only within this column. Each product of two
+        # int32 weights plus one int32 partial sum fits in int64.
+        dst = start
+        for j in range(start, end):
+            v = indices[j]
+            weight = data[j]
+            if bypass[v]:
+                weight *= data[indptr[v]]
+                v = indices[indptr[v]]
+            k = slot[v]
+            if start <= k < dst:
+                weight += data[k]
+            else:
+                k = dst
+                slot[v] = k
+                indices[k] = v
+                dst += 1
+            if weight < -2147483648 or weight > 2147483647:
+                raise OverflowError("Contracted edge exceeds int32")
+            data[k] = <int>weight
+
+        # Drop cancellations before deciding whether u has just one child.
+        k = start
+        for j in range(start, dst):
+            if data[j]:
+                indices[k] = indices[j]
+                data[k] = data[j]
+                k += 1
+        bypass[u] = not protected[u] and k - start == 1
+        for j in range(k, end):
+            data[j] = 0
+    return np.any(np.asarray(bypass))
+
+
 def spsolve_forward_triangular(A: "csc_matrix", b: np.ndarray) -> None:
     """Solves the system (I-A)x = b in place, where A is a lower triangular zero-diagonal matrix."""
     
@@ -833,10 +937,11 @@ cdef int[:] get_index_count(np.ndarray[int, ndim=1] indices, int num_nodes):
     Returns an array of length num_nodes whose entry i contains the count of 
     occurrences of i in indices.
     """
-    cdef int index
+    cdef int index, i
     cdef int[:] counts = np.zeros(num_nodes, dtype=np.int32)
     
-    for index in indices:
+    for i in range(len(indices)):
+        index = indices[i]
         if index >= num_nodes or index < 0:
             raise ValueError("Entrices of indices must belong to [0, num_nodes)")
         counts[index] += 1
