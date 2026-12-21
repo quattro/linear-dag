@@ -66,6 +66,9 @@ def _contract_paths(int[:] indptr, int[:] indices, int[:] data, np.uint8_t[:] pr
     # first edge already points to its final destination. Each original edge
     # contributes to at most one output edge, so the column always fits.
     cdef int n = len(indptr) - 1
+    # Mark dead ends as soon as all paths from a node cancel. Its parents
+    # can then become single-child nodes during this same reverse pass.
+    cdef int DEAD = 2
     cdef np.uint8_t[:] bypass = np.zeros(n, dtype=np.uint8)
     cdef int[:] slot = np.full(n, -1, dtype=np.int32)
     cdef int u, v, j, start, end, dst, k
@@ -86,6 +89,8 @@ def _contract_paths(int[:] indptr, int[:] indices, int[:] data, np.uint8_t[:] pr
         dst = start
         for j in range(start, end):
             v = indices[j]
+            if bypass[v] == DEAD:
+                continue
             weight = data[j]
             if bypass[v]:
                 weight *= data[indptr[v]]
@@ -109,7 +114,8 @@ def _contract_paths(int[:] indptr, int[:] indices, int[:] data, np.uint8_t[:] pr
                 indices[k] = indices[j]
                 data[k] = data[j]
                 k += 1
-        bypass[u] = not protected[u] and k - start == 1
+        if not protected[u]:
+            bypass[u] = DEAD if k == start else (k - start == 1)
         for j in range(k, end):
             data[j] = 0
     return np.any(np.asarray(bypass))

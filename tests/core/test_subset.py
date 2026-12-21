@@ -135,6 +135,7 @@ def test_mixed_ploidy():
     result = g.subset(individual_mask=[True, True, False])
     np.testing.assert_array_equal(result.sex, [1, 2])
     assert result.iids.to_list() == ["a", "b"]
+    assert result.add_individual_nodes().n_individuals == 2
     assert_genotypes(result, np.array([[1], [0], [1]]))
 
 
@@ -162,12 +163,13 @@ def test_parallel_paths_share_destinations_across_columns():
     assert_genotypes(result, np.eye(2))
 
 
-def test_fixed_width_alleles_and_ids(tmp_path):
+@pytest.mark.parametrize("positions", [[12, 13], np.array([b"12", b"13"], dtype="S10")])
+def test_fixed_width_alleles_and_ids(tmp_path, positions):
     import h5py
 
     path = tmp_path / "variants.h5"
     with h5py.File(path, "w") as f:
-        f["POS"] = [12, 13]
+        f["POS"] = positions
         f["CHROM"] = np.array([b"chr22", b"chr22"])
         f["ID"] = np.array([b"id1", b"id23"])
         f["REF"] = np.array([b"A", b"C"])
@@ -183,3 +185,30 @@ def test_explicit_zero_does_not_keep_dead_path():
     assert small.A.shape == (3, 3)
     assert small.nnz == 0
     assert_genotypes(small, np.ones((2, 1)))
+
+
+def test_interleaved_haplotypes_fail_before_individual_selection(test_data_dir):
+    g = LinearARG.from_vcf(test_data_dir / "1kg_small.vcf", include_samples=[0, 2, 1, 3])
+    with pytest.raises(ValueError, match="Haplotype IDs disagree"):
+        g.subset(individual_mask=[True, False])
+
+
+def test_inspecting_lazy_index_before_first_product(linarg_h5_path, first_block_name):
+    g = LinearARG.read(linarg_h5_path, block=first_block_name).subset()
+    assert g.num_nonunique_indices is None
+    x = np.ones((g.shape[1], 3))
+    np.testing.assert_array_equal(g @ x, g._matmat_scipy(x))
+    assert g.num_nonunique_indices > 0
+
+
+def test_cancellation_exposes_single_child():
+    g = make_graph(6, [(0, 1, 1), (1, 2, 1), (2, 3, 1), (3, 5, 1), (1, 4, 1), (2, 5, -1)], [0], [0])
+    small = g.subset()
+    assert small.nnz == small.subset().nnz == 1
+    assert_genotypes(small, np.array([[0], [1]]))
+
+
+def test_remove_sample_iterables(linarg_h5_path, first_block_name):
+    g = LinearARG.read(linarg_h5_path, block=first_block_name)
+    for ids in ({g.iids[0]}, iter([g.iids[0]])):
+        assert g.remove_samples(ids).n_samples == g.n_samples - 2

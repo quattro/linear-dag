@@ -580,6 +580,8 @@ class LinearARG(LinearOperator):
 
             The result includes the metadata loaded on the source. Use
             `load_metadata=True` when reading a graph to retain variant annotations.
+            For mixed ploidy, restore the per-individual `sex` array after
+            reading, since the HDF5 format does not store this array.
 
         !!! Example
 
@@ -616,6 +618,13 @@ class LinearARG(LinearOperator):
         sizes = np.full(self.n_samples // 2, 2) if self.sex is None else np.where(self.sex == 1, 1, 2)
         if sizes.sum() != self.n_samples or (self.n_individuals is not None and len(sizes) != self.n_individuals):
             raise ValueError("Inconsistent haplotype counts for individual_mask")
+        # Repeated row IDs identify individuals in phased VCFs. Reject
+        # interleaved pairs, e.g. after arbitrary row selection from a VCF.
+        if self.iids is not None and len(self.iids) == self.n_samples and self.iids.n_unique() < self.n_samples:
+            ids = self.iids.to_numpy()
+            ends = np.cumsum(sizes)
+            if not np.array_equal(ids[ends - sizes], ids[ends - 1]):
+                raise ValueError("Haplotype IDs disagree within an individual")
         return sizes
 
     def _subset(self, rows, people, sites, remove_monomorphic):
@@ -668,6 +677,8 @@ class LinearARG(LinearOperator):
         """
         if self.iids is None or not len(self.iids):
             raise ValueError("Sample removal by ID requires IDs")
+        if not np.isscalar(iids_to_remove):
+            iids_to_remove = list(iids_to_remove)
         keep = ~np.isin(self.iids, iids_to_remove)
         if len(keep) != self.n_samples:
             return self.subset(individual_mask=keep, remove_monomorphic=remove_monomorphic)
@@ -1187,10 +1198,13 @@ class LinearARG(LinearOperator):
             f = file[block] if block else file
             # Decode into variable-length strings directly. A single long
             # allele can otherwise pad every row in a NumPy Unicode array.
-            v_info = pl.LazyFrame({
-                field: pl.Series(f[field][:]).cast(pl.Int32 if field == "POS" else pl.String)
-                for field in ("CHROM", "POS", "ID", "REF", "ALT")
-            })
+            fields = {}
+            for field in ("CHROM", "POS", "ID", "REF", "ALT"):
+                values = pl.Series(f[field][:])
+                if values.dtype == pl.Binary:
+                    values = values.cast(pl.String)
+                fields[field] = values.cast(pl.Int32 if field == "POS" else pl.String)
+            v_info = pl.LazyFrame(fields)
         return v_info
 
     @staticmethod
@@ -1409,6 +1423,7 @@ class LinearARG(LinearOperator):
                 individual_indices=individual_indices,
             )
             self.nonunique_indices = np.asarray(self.nonunique_indices)
+            self.__dict__.pop("num_nonunique_indices", None)
 
     @cached_property
     def num_nonunique_indices(self) -> Optional[int]:
@@ -1439,6 +1454,8 @@ class LinearARG(LinearOperator):
 
         - New [`linear_dag.core.lineararg.LinearARG`][] instance that includes individual nodes.
         """
+        if sex is None:
+            sex = self.sex
         A, individual_indices = add_individuals_to_graph(self.A.tocsc(copy=False), self.sample_indices, sex=sex)
         individuals_graph = DiGraph.from_csr(A)  # edges are defined the other way around
         A = csc_matrix(linearize_brick_graph(individuals_graph))
@@ -1451,7 +1468,7 @@ class LinearARG(LinearOperator):
             self.variants,
             iids=self.iids,
             nonunique_indices=None,
-            sex=self.sex if sex is None else sex.copy(),
+            sex=None if sex is None else sex.copy(),
         )
         linarg.calculate_nonunique_indices()
 
