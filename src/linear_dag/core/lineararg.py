@@ -21,6 +21,7 @@ from linear_dag.core.operators import get_pairing_matrix
 from linear_dag.core.solve import get_carriers, get_nonunique_indices_csc
 from linear_dag.genotype import read_vcf
 
+from ._hdf5_strings import PACKED_STRING_ENCODING, read_strings, write_strings
 from .digraph import DiGraph
 from .linear_arg_inference import linear_arg_from_genotypes
 from .one_sparse import OneSparseMatrix
@@ -921,6 +922,10 @@ class LinearARG(LinearOperator):
             group inside an existing or new HDF5 container. Otherwise the file
             is written as a root-level single-block object.
 
+            String fields use compressed UTF-8 bytes and offsets. This reader
+            also supports legacy string datasets; older readers need upgrading
+            to read newly written files.
+
         **Arguments:**
 
         - `h5_fname`: Base path/prefix used for output files.
@@ -992,11 +997,8 @@ class LinearARG(LinearOperator):
                     "nonunique_indices", data=self.nonunique_indices, compression=compression_option, shuffle=True
                 )
             if self.iids is not None and "iids" not in f.keys():
-                str_iids = np.array(self.iids, dtype=object)
-                f.create_dataset(
-                    "iids",
-                    data=str_iids,
-                    dtype=h5py.string_dtype(encoding="utf-8"),
+                write_strings(
+                    f, "iids", self.iids,
                     compression=compression_option,
                     shuffle=True,
                 )
@@ -1013,10 +1015,8 @@ class LinearARG(LinearOperator):
                             shuffle=True,
                         )
                     else:
-                        destination.create_dataset(
-                            field,
-                            data=np.array(variant_info[field].fill_null("."), dtype=object),
-                            dtype=h5py.string_dtype(encoding="utf-8"),
+                        write_strings(
+                            destination, field, variant_info[field].fill_null("."),
                             compression=compression_option,
                             shuffle=True,
                         )
@@ -1138,8 +1138,7 @@ class LinearARG(LinearOperator):
                     compression=get_blosc_filter(self.nonunique_indices),
                 )
             if self.iids is not None and "iids" not in f.keys():
-                str_iids = np.array(self.iids, dtype="S")
-                f.create_dataset("iids", data=str_iids, compression=get_blosc_filter(str_iids))
+                write_strings(f, "iids", self.iids, compression=get_blosc_filter(np.empty(0, dtype=np.uint8)))
             if self.n_individuals is not None:
                 destination.attrs["n_individuals"] = self.n_individuals
             if self.variants is not None:
@@ -1153,12 +1152,9 @@ class LinearARG(LinearOperator):
                             compression=get_blosc_filter(pos_data),
                         )
                     else:
-                        str_data = np.array(variant_info[field].fill_null("."), dtype=object)
-                        destination.create_dataset(
-                            field,
-                            data=str_data,
-                            dtype=h5py.string_dtype(encoding="utf-8"),
-                            compression=get_blosc_filter(str_data),
+                        write_strings(
+                            destination, field, variant_info[field].fill_null("."),
+                            compression=get_blosc_filter(np.empty(0, dtype=np.uint8)),
                         )
 
             if save_threshold:
@@ -1200,7 +1196,9 @@ class LinearARG(LinearOperator):
             # allele can otherwise pad every row in a NumPy Unicode array.
             fields = {}
             for field in ("CHROM", "POS", "ID", "REF", "ALT"):
-                values = pl.Series(f[field][:])
+                values = pl.Series(f[field][:]) if field == "POS" else pl.Series(
+                    [v.decode("utf-8") for v in read_strings(f[field])], dtype=pl.String
+                )
                 if values.dtype == pl.Binary:
                     values = values.cast(pl.String)
                 fields[field] = values.cast(pl.Int32 if field == "POS" else pl.String)
@@ -1256,7 +1254,7 @@ class LinearARG(LinearOperator):
 
         fname = h5_fname if str(h5_fname).endswith(".h5") else str(h5_fname) + ".h5"
         with h5py.File(fname, "r") as file:
-            iids = pl.Series(file["iids"][:].astype(str))
+            iids = pl.Series("iids", [v.decode("utf-8") for v in read_strings(file["iids"])], dtype=pl.String)
             f = file[block] if block else file
             shape = (f.attrs["n"], f.attrs["n"])
             if not compress_edge_weights:
@@ -1579,7 +1577,11 @@ def list_blocks(h5_fname: Union[str, PathLike]) -> pl.DataFrame:
         return (*chrom_key, start_key)
 
     with h5py.File(h5_fname, "r") as f:
-        block_names = [b for b in list(f.keys()) if isinstance(f[b], h5py.Group) and b != "iids"]
+        block_names = [
+            name for name, group in f.items()
+            if isinstance(group, h5py.Group) and name != "iids"
+            and group.attrs.get("string_encoding") != PACKED_STRING_ENCODING
+        ]
         block_names = sorted(block_names, key=parse_block_name)
 
         if not block_names:
@@ -1615,8 +1617,7 @@ def list_iids(h5_fname: Union[str, PathLike]) -> pl.Series:
     with h5py.File(h5_fname, "r") as h5f:
         if "iids" not in h5f.keys():
             raise ValueError("iids not found in HDF5 file")
-        iids_data = h5f["iids"][:]
-        iids = pl.Series("iids", iids_data.astype(str))
+        iids = pl.Series("iids", [v.decode("utf-8") for v in read_strings(h5f["iids"])], dtype=pl.String)
     return iids
 
 
@@ -1691,7 +1692,7 @@ def compute_variant_filter_mask(
         maf = np.minimum(af, 1 - af)
 
         if bed_regions is not None:
-            chrom = g["CHROM"][:].astype(str)
+            chrom = np.array([v.decode("utf-8") for v in read_strings(g["CHROM"])], dtype=str)
             pos = g["POS"][:]
             in_bed = variants_in_bed_regions(chrom, pos, bed_regions)
 
@@ -1772,17 +1773,17 @@ def load_variant_info(
                 maf = np.minimum(af, 1 - af)
                 mask = maf > maf_threshold
             else:
-                mask = np.ones(g["allele_counts"].shape[0], dtype=bool)
+                mask = np.ones(g.attrs["n_variants"], dtype=bool)
 
             # Only process if any variants pass the filter
             if np.any(mask):
                 if columns in ("all", "no_id"):
-                    chrom_list.extend(g["CHROM"][:][mask])
+                    chrom_list.extend(read_strings(g["CHROM"])[mask])
                     pos_list.extend(g["POS"][:][mask])
-                    ref_list.extend(g["REF"][:][mask])
-                    alt_list.extend(g["ALT"][:][mask])
+                    ref_list.extend(read_strings(g["REF"])[mask])
+                    alt_list.extend(read_strings(g["ALT"])[mask])
                 if columns in ("all", "id_only"):
-                    id_list.extend(g["ID"][:][mask])
+                    id_list.extend(read_strings(g["ID"])[mask])
 
     # Build LazyFrame from collected data
     data_dict = {}

@@ -1,10 +1,12 @@
 import numpy as np
 import polars as pl
 import pytest
+import h5py
 
 from scipy.sparse import csc_matrix
 
 from linear_dag import LinearARG, OneSparseMatrix
+from linear_dag.core.lineararg import list_blocks, list_iids, load_variant_info
 
 
 def assert_genotypes(graph, expected):
@@ -15,6 +17,46 @@ def assert_genotypes(graph, expected):
     np.testing.assert_array_equal(np.eye(n) @ graph, expected)
     np.testing.assert_array_equal(graph @ np.ones(m), expected.sum(axis=1))
     np.testing.assert_array_equal(graph.allele_counts, expected.sum(axis=0))
+
+
+@pytest.mark.parametrize("blosc", [False, True])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_subset_packed_metadata_roundtrip(linarg_h5_path, first_block_name, tmp_path, blocked, blosc):
+    if blosc:
+        pytest.importorskip("hdf5plugin")
+    graph = LinearARG.read(linarg_h5_path, block=first_block_name, load_metadata=True)
+    people = np.arange(graph.n_individuals) % 2 == 0
+    sites = np.arange(graph.shape[1]) % 3 == 0
+    subset = graph.subset(individual_mask=people, variant_mask=sites)
+    expected = subset @ np.eye(subset.shape[1])
+    info = subset.variants.collect()
+    # Exercise non-ASCII and highly variable lengths without padding all rows.
+    ids = ["é" if i % 2 else "long-" + "A" * 1000 for i in range(info.height)]
+    subset.variants = info.with_columns(pl.Series("ID", ids)).lazy()
+    path = tmp_path / "subset.h5"
+    block = ("chr21_1_100" if blosc else "chr21:1-100") if blocked else None
+    kwargs = {"block_info": {"chrom": "chr21", "start": 1, "end": 100}} if blocked else {}
+    if blosc:
+        subset.write_blosc(path, **kwargs)
+    else:
+        subset.write(path, **kwargs)
+    loaded = LinearARG.read(path, block=block, load_metadata=True)
+    assert_genotypes(loaded, expected)
+    assert loaded.variants.collect().equals(subset.variants.collect())
+    assert loaded.iids.equals(subset.iids)
+    assert list_iids(path).to_list() == subset.iids.to_list()
+    if blocked:
+        assert list_blocks(path)["block_name"].to_list() == [block]
+        assert load_variant_info(path, [block], columns="all").collect()["ID"].cast(pl.String).to_list() == ids
+    else:
+        assert list_blocks(path) is None
+    with h5py.File(path, "r") as f:
+        g = f[block] if blocked else f
+        for name in ("CHROM", "ID", "REF", "ALT"):
+            assert g[name].attrs["string_encoding"] == "packed_utf8_v1"
+            assert g[name]["offsets"].dtype.kind == "u"
+            assert g[name]["bytes"].dtype == np.uint8
+        assert f["iids"].attrs["string_encoding"] == "packed_utf8_v1"
 
 
 @pytest.mark.parametrize("drop", [False, True])
